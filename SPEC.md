@@ -94,6 +94,7 @@ agent iterates.
 45. As a scientist, I want a **feedback** button on the sheet I am looking at, so that once my comments are pinned the agent that made the figure starts on them without my going back to the terminal to say so.
 46. As a scientist, I want a **download** button on the sheet I am looking at that gives me the file exactly as it was published — the real SVG, PNG, or PDF, not a screenshot — so that the figure I approved on the desk is the one that goes into the slide or the manuscript.
 47. As a scientist, I want to type `desk export` and get a directory holding every comment I ever pinned on my figures, open and resolved, with the figure as it was when I pinned each one and as it was when I resolved it, so that what I said about a hundred plots is a record I can hand to a different agent to learn from, or distil into a skill, rather than something that evaporated with the chat.
+48. As a scientist, I want to pin a **question** on a figure — a comment that starts with `#question` — that stays on it through every new version until I resolve it, and to get the agent's answer back in a thread under it, so that "is this the raw trace or filtered?" is asked where I am looking and answered where I asked, rather than being wiped by the next re-run or buried in the chat.
 
 ## Implementation Decisions
 
@@ -214,8 +215,9 @@ sheet and no layout, so every open page redraws its pins and nothing can
 move. The pins themselves are the one accepted exception to "nothing paints
 over a figure": small numbered circles and a thin outline, in fullscreen
 only. On the desk a sheet shows only a count of its open comments on its
-paper margin. What stayed cut: agent-authored text, replies, freehand (an
-agent cannot read a squiggle), and a version-stepping UI.
+paper margin. What stayed cut: agent-authored text and replies, except
+the one case of a question's thread below (story 48); freehand (an agent
+cannot read a squiggle); and a version-stepping UI.
 
 **Feedback is read, never pushed.** `desk feedback [path] [--all] [--json]`
 prints every open comment on one sheet, or on the sheets the agent put up,
@@ -243,9 +245,10 @@ makes it, re-runs the script so the watched sheet updates in place, and
 tells the user to look and resolve what is fixed. A sheet with an origin is
 a copy whose script is elsewhere, so its feedback is reported, not acted on.
 What stayed cut: read-back in the other direction (the agent never learns
-whether the user looked), anything model-invoked, and agent-authored text —
-the agent reads comments and never writes, resolves, removes, or replies to
-one. Layout authority stays the user's; so does the last word on a figure.
+whether the user looked), anything model-invoked, and agent-authored text,
+with one exception — the agent reads comments and never writes, resolves,
+or removes one, and it replies only in a question's thread (story 48).
+Layout authority stays the user's; so does the last word on a figure.
 
 **The feedback button is the user asking, from the page.** Story 45. The
 browser talks only to the desk, and no harness lets a page put words in a
@@ -301,9 +304,35 @@ a file it does not have: a version named by a comment from before this rule
 is listed with `retained: false`. What is not in the bundle is the agent's
 half — the change to the plotting code between the two versions — which
 was never on the desk; that lives in whatever ran the agent. What stays
-cut: agent-authored text, a channel from the bundle back into the desk,
-and the version-stepping UI. The `/desk` skill does not mention export; it
+cut: agent-authored text beyond its answers in question threads, a channel
+from the bundle back into the desk, and the version-stepping UI. The `/desk` skill does not mention export; it
 is the user's command, not part of the loop.
+
+**A question is the comment that is not feedback on the figure.** Story
+48. An experiment, on a branch, to test one observation: sometimes the user
+looking at a figure has nothing to fix, only something to ask, and the
+comment that carries the ask had the wrong lifetime. A plain comment is
+about the version it was made on, so a new version starts clean and
+`feedback` counts only the latest — right for "the legend covers the data",
+wrong for "is this the raw trace?", which the next re-run would hide
+unanswered. So a comment the user begins with `#question` is stored with
+`kind: "question"`, the tag stripped, and one rule changes for it: it is
+open on the version it was asked on and every later one, until the user
+resolves it. That one predicate (`is_open_on`, in the store, and repeated
+once on the page) gives the badge, the feedback button, `present`'s third
+line, and the report. A question has a `replies` thread, and the thread is
+the one place an agent writes on the desk: `desk answer <path> <n> "..."`
+posts `{"op": "reply", "author": "agent"}`, which the desk refuses on a
+plain comment, a resolved question, or a stale version, so the agent still
+cannot add, resolve, or remove anything, and its words land under the
+user's question, never on the figure. The user follows up in the same
+thread from the popover, and resolves it when they are done; the report
+marks a question `(unanswered)` whenever the user had the last word. The
+pin is a ring with a `?`, the same ink, so a thing asked reads differently
+from a thing wanted. Export carries `kind` and `replies`. What stays cut:
+agent-authored text anywhere else, the agent resolving anything, and
+threads on plain comments — a change request is met in the plotting code,
+not discussed.
 
 **Trash tombstones the path.** A trashed path stops being watched and will not
 be re-created by a subsequent file change. An explicit `/desk` on that path
@@ -415,15 +444,15 @@ integration. These are verified by looking at the thing.
 
 Deliberately cut during design, each for a stated reason:
 
-- **Captions, notes, and agent-authored text.** The agent shows a picture; it does not narrate.
+- **Captions, notes, and agent-authored text.** The agent shows a picture; it does not narrate. One exception since story 48: an answer in the thread of a question the user asked, and nowhere else.
 - **Agent-authored clusters or grouping.** Layout is the user's alone.
 - **Multiple desks** was cut here as "one desk", and reversed on request: story 42. What stays cut is any coupling between desks — no moving a sheet from one to another, no desk-of-desks, no per-desk address for sending.
 - **Mobile and tablet.** Desktop browser only, despite the iPad being on the tailnet.
 - **HTTPS, tokens, passwords, any auth.** Tailscale is the perimeter.
 - **MCP server.** Binds to one client for no gain over a shell command.
 - **Model-invoked presentation.** User types `/desk`; the model never fires it.
-- **Read-back / acknowledgement.** Cut as "the agent learns nothing about whether the user looked", and reversed in one direction only: story 44, then story 45. The agent can read the user's comments when the user asks it to (`/desk feedback`, a `desk present` that reports open comments, or the feedback button on the sheet, which wakes a `desk feedback --wait`). What stays cut: the agent still learns nothing about whether the user looked, nothing reaches it unasked, and it cannot acknowledge, resolve, or reply.
-- **Annotation and two-way feedback.** Cut as "storage should not preclude it later, but no code now", and reversed once the desk had proved it gets used: story 43. What stays cut is agent-authored text of any kind — the agent never writes, replies to, resolves, or removes a comment — freehand drawing, and painting over a figure, except for the pins themselves.
+- **Read-back / acknowledgement.** Cut as "the agent learns nothing about whether the user looked", and reversed in one direction only: story 44, then story 45. The agent can read the user's comments when the user asks it to (`/desk feedback`, a `desk present` that reports open comments, or the feedback button on the sheet, which wakes a `desk feedback --wait`). What stays cut: the agent still learns nothing about whether the user looked, nothing reaches it unasked, and it cannot acknowledge or resolve. It can reply in exactly one place, a question's thread (story 48).
+- **Annotation and two-way feedback.** Cut as "storage should not preclude it later, but no code now", and reversed once the desk had proved it gets used: story 43. What stays cut is agent-authored text, save one kind — the agent never writes, resolves, or removes a comment, and replies only to a question, in its thread (story 48) — freehand drawing, and painting over a figure, except for the pins themselves.
 - **Directory watching, watch registry, drop directory, inbox flood caps.** All obsoleted by implicit path watching.
 - **Version-stepping UI.** Versions are stored; no interface exposes them until one is actually wanted.
 - **Cross-machine watching.** A desk watches files on its own disk only. Sending (`--to`) puts a *copy* on another desk, updated when it is sent again and not before; the relay that would forward every version was cut as the zombie the trash exists to prevent. This narrows the original cut of "multi-machine publishing", reversed for one case: one person's figure on another person's desk.

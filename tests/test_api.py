@@ -1891,7 +1891,10 @@ def test_a_comment_is_a_record_on_the_sheet_not_layout(desk, figures):
     index = _json.loads((desk.desk_dir / "sheets.json").read_text())
     [record] = index["sheets"]
     [stored] = record["comments"]
-    assert set(stored) == {"id", "version", "anchor", "text", "created_at", "resolved_at", "resolved_version"}
+    assert set(stored) == {
+        "id", "kind", "version", "anchor", "text", "created_at", "resolved_at", "resolved_version", "replies"
+    }
+    assert stored["kind"] == "comment" and stored["replies"] == []
     assert stored["anchor"] is None
     assert "comments" not in _json.dumps(before)
 
@@ -2823,8 +2826,8 @@ def test_desk_export_writes_every_comment_and_version_another_agent_can_read(des
     assert open_["number"] == 2 and open_["anchor"] is None and open_["resolved_version"] is None
     assert open_["resolved_at"] is None and open_["location"] == "whole sheet"
     assert set(resolved) == {
-        "id", "number", "version", "resolved_version", "anchor", "location",
-        "pixels_on_version", "text", "created_at", "resolved_at",
+        "id", "number", "kind", "version", "resolved_version", "anchor", "location",
+        "pixels_on_version", "text", "created_at", "resolved_at", "replies",
     }
     assert "# A desk export" in (out / "README.md").read_text()
     assert str(quiet) not in proc.stdout and len(list((out / "sheets").iterdir())) == 1
@@ -3017,3 +3020,209 @@ def test_start_new_version_keeps_figure_and_old_comments_without_resolving(desk,
     assert desk.post("/api/version", {"sheet_id": "ghost", "version": 2}).status == 400
     desk.post("/api/trash", {"sheet_id": sid})
     assert desk.post("/api/version", {"sheet_id": sid, "version": 2}).status == 400
+
+
+# --- 22: questions and answers ---------------------------------------------
+
+
+def _answer(desk, *args, cwd=None):
+    return run_desk("answer", *args, cwd=cwd, port=desk.port, data_dir=desk.data_dir)
+
+
+def test_a_comment_that_starts_with_question_is_a_question_without_the_tag(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+
+    resp = _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="  #Question  why is this axis log?")
+    assert resp.status == 200, resp.text
+    [question] = resp.json()["sheet"]["comments"]
+    assert question["kind"] == "question"
+    assert question["text"] == "why is this axis log?"
+    assert question["replies"] == []
+
+    plain = _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="the #question tag inside is just text")
+    assert plain.json()["sheet"]["comments"][1]["kind"] == "comment"
+    broken = _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="#question:\nShift-Enter after the tag?")
+    assert broken.json()["sheet"]["comments"][2]["kind"] == "question"
+    assert broken.json()["sheet"]["comments"][2]["text"] == "Shift-Enter after the tag?"
+    for text in ("#question", "#question   ", "#questions"):
+        resp = _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text=text)
+        assert (resp.status == 400) == (text != "#questions"), text
+    assert "needs some text after #question" in _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="#question").text
+
+
+def test_a_question_outlives_new_versions_until_resolved_and_a_comment_does_not(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    _comment(desk, "add", sheet_id=sheet["id"], anchor={"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}, text="#question is this the raw data?")
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="needs a title")
+    assert desk.sheets()[0]["open_comments"] == 2
+
+    fig.write_text(SVG.format(color="blue"))
+    with desk.events() as stream:
+        desk.publish(fig)
+        stream.await_event("sheet.version")
+    [back] = desk.sheets()
+    assert back["version"] == 2
+    assert back["open_comments"] == 1, "the question is still waiting; the comment was about v1"
+    question, comment = back["comments"]
+    assert question["version"] == 1 and question["resolved_at"] is None
+    assert comment["version"] == 1 and comment["resolved_at"] is None
+
+    response = _comment(desk, "resolve", sheet_id=sheet["id"], comment_id=question["id"], version=2)
+    assert response.json()["sheet"]["open_comments"] == 0
+    assert response.json()["sheet"]["comments"][0]["resolved_version"] == 2
+
+
+def test_a_reply_goes_in_an_open_questions_thread_and_nowhere_else(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    sid = sheet["id"]
+    qid = _comment(desk, "add", sheet_id=sid, anchor=None, text="#question why log?").json()["sheet"]["comments"][0]["id"]
+    cid = _comment(desk, "add", sheet_id=sid, anchor=None, text="bigger font").json()["sheet"]["comments"][1]["id"]
+
+    with desk.events() as stream:
+        resp = _comment(desk, "reply", sheet_id=sid, comment_id=qid, author="agent", text="the values span 4 decades")
+        event = stream.await_event("sheet.changed")
+    assert resp.status == 200, resp.text
+    [reply] = resp.json()["sheet"]["comments"][0]["replies"]
+    assert reply["author"] == "agent" and reply["text"] == "the values span 4 decades" and reply["version"] == 1
+    assert event["sheet"]["comments"][0]["replies"] == [reply]
+    assert "layout" not in event
+
+    follow = _comment(desk, "reply", sheet_id=sid, comment_id=qid, author="user", text="ok, say so in the caption")
+    assert [r["author"] for r in follow.json()["sheet"]["comments"][0]["replies"]] == ["agent", "user"]
+
+    for bad in (
+        {"comment_id": cid, "author": "agent", "text": "no thread here"},
+        {"comment_id": qid, "author": "bot", "text": "who?"},
+        {"comment_id": qid, "author": "agent", "text": "   "},
+        {"comment_id": "ghost", "author": "agent", "text": "nobody"},
+        {"comment_id": qid, "author": "agent", "text": "stale", "version": 9},
+    ):
+        resp = _comment(desk, "reply", sheet_id=sid, **bad)
+        assert resp.status == 400, bad
+    assert "not a question" in _comment(desk, "reply", sheet_id=sid, comment_id=cid, author="agent", text="x").text
+
+    _comment(desk, "resolve", sheet_id=sid, comment_id=qid)
+    resp = _comment(desk, "reply", sheet_id=sid, comment_id=qid, author="agent", text="too late")
+    assert resp.status == 400 and "resolved" in resp.text
+
+    desk.restart()
+    [back] = desk.sheets()
+    assert [r["text"] for r in back["comments"][0]["replies"]] == ["the values span 4 decades", "ok, say so in the caption"]
+    assert back["comments"][0]["kind"] == "question" and back["comments"][1]["replies"] == []
+
+
+def test_a_damaged_reply_is_dropped_alone_and_a_legacy_comment_is_a_comment(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    qid = _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="#question why?").json()["sheet"]["comments"][0]["id"]
+    _comment(desk, "reply", sheet_id=sheet["id"], comment_id=qid, author="agent", text="because")
+    desk.stop()
+    index_path = desk.desk_dir / "sheets.json"
+    index = _json.loads(index_path.read_text())
+    [record] = index["sheets"]
+    record["comments"][0]["replies"] += ["junk", {"author": "agent"}, {"author": "nobody", "text": "x", "version": 1}]
+    record["comments"].append(
+        {"id": "legacy", "version": 1, "anchor": None, "text": "from before", "created_at": 1, "resolved_at": None}
+    )
+    record["comments"].append(
+        {"id": "odd", "kind": "poem", "version": 1, "anchor": None, "text": "odd kind", "created_at": 1,
+         "resolved_at": None, "replies": [{"author": "agent", "text": "no thread", "version": 1}]}
+    )
+    index_path.write_text(_json.dumps(index))
+    desk.start()
+
+    question, legacy, odd = desk.sheets()[0]["comments"]
+    assert [r["text"] for r in question["replies"]] == ["because"]
+    assert legacy["kind"] == "comment" and legacy["replies"] == []
+    assert odd["kind"] == "comment" and odd["replies"] == [], "only a question has a thread"
+
+
+def test_desk_feedback_reports_questions_with_their_thread_across_versions(desk, figures):
+    raster = figures / "raster.png"
+    raster.write_bytes(png(100, 100))
+    sid = desk.publish(raster).json()["sheet"]["id"]
+    _comment(desk, "add", sheet_id=sid, anchor={"x": 0.5, "y": 0.5, "w": 0.5, "h": 0.5}, text="#question what is the unit?")
+    _comment(desk, "add", sheet_id=sid, anchor=None, text="on v1 only")
+    raster.write_bytes(png(200, 300))
+    desk.publish(raster)
+    _comment(desk, "add", sheet_id=sid, anchor=None, text="on v2")
+
+    proc = _feedback(desk, cwd=figures)
+    assert proc.returncode == 0, proc.stderr
+    out = proc.stdout
+    assert "v2 · 1 open comment · 1 open question · 200×300 px" in out
+    assert "#1  question on v1 — lower right" in out
+    assert "pixels on v2: x 100–200, y 150–300 (of 200×300)" in out
+    assert "pixels on v1: x 50–100, y 50–100" in out
+    assert "      what is the unit?\n" in out
+    assert f'(unanswered — run: desk answer {raster} 1 "...")' in out
+    assert "on v1 only" not in out
+    assert "on v2" in out
+    _comment(desk, "resolve", sheet_id=sid, comment_id=desk.sheets()[0]["comments"][2]["id"])
+    assert "v2 · 1 open question · 200×300 px" in _feedback(desk, cwd=figures).stdout, "no zero term for comments"
+    _comment(desk, "add", sheet_id=sid, anchor=None, text="on v2 again")
+
+    answered = _answer(desk, str(raster), "1", "millivolts, from the amplifier", cwd=figures)
+    assert answered.returncode == 0, answered.stderr
+    assert "answered question #1 on raster.png v2 — 1 reply in its thread" in answered.stdout
+    _comment(desk, "reply", sheet_id=sid, comment_id=desk.sheets()[0]["comments"][0]["id"], author="user", text="then say\nmV")
+
+    proc = _feedback(desk, cwd=figures)
+    out = proc.stdout
+    assert "      ↳ you on v2: millivolts, from the amplifier\n" in out
+    assert "      ↳ user on v2: then say\n        mV\n" in out
+    assert "unanswered" in out, "the user had the last word, so it waits on the agent again"
+
+    data = _json.loads(_feedback(desk, "--json", cwd=figures).stdout)
+    [sheet] = data["sheets"]
+    question = sheet["comments"][0]
+    assert question["kind"] == "question"
+    assert [(r["author"], r["text"]) for r in question["replies"]] == [
+        ("agent", "millivolts, from the amplifier"), ("user", "then say\nmV")
+    ]
+    assert sheet["comments"][1]["kind"] == "comment" and sheet["comments"][1]["replies"] == []
+
+
+def test_desk_answer_refuses_what_is_not_an_open_question(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    sid = sheet["id"]
+    _comment(desk, "add", sheet_id=sid, anchor=None, text="bigger font")
+    qid = _comment(desk, "add", sheet_id=sid, anchor=None, text="#question done?").json()["sheet"]["comments"][1]["id"]
+    _comment(desk, "resolve", sheet_id=sid, comment_id=qid)
+
+    plain = _answer(desk, str(fig), "1", "sure", cwd=figures)
+    assert plain.returncode != 0 and "is a comment, not a question" in plain.stderr
+    done = _answer(desk, str(fig), "2", "yes", cwd=figures)
+    assert done.returncode != 0 and "is resolved" in done.stderr
+    missing = _answer(desk, str(fig), "9", "hello?", cwd=figures)
+    assert missing.returncode != 0 and "no comment #9" in missing.stderr
+    blank = _answer(desk, str(fig), "2", "  ", cwd=figures)
+    assert blank.returncode != 0 and "needs some text" in blank.stderr
+    elsewhere = _answer(desk, str(figures / "nope.svg"), "1", "x", cwd=figures)
+    assert elsewhere.returncode != 0 and "is not a sheet on the desk" in elsewhere.stderr
+    assert desk.sheets()[0]["comments"][1]["replies"] == []
+
+
+def test_desk_answer_never_starts_the_server(free_port, tmp_path):
+    proc = run_desk("answer", "fig.svg", "1", "x", cwd=tmp_path, port=free_port, data_dir=tmp_path / "data")
+    assert proc.returncode != 0
+    assert "not running" in proc.stderr
+    assert not (tmp_path / "data").exists()
+
+
+def test_a_lone_question_from_an_older_version_still_lets_the_user_press_feedback(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    sid = sheet["id"]
+    _comment(desk, "add", sheet_id=sid, anchor=None, text="#question which seed was this?")
+    fig.write_text(SVG.format(color="blue"))
+    with desk.events() as stream:
+        desk.publish(fig)
+        stream.await_event("sheet.version")
+    assert desk.sheets()[0]["version"] == 2
+
+    resp = desk.post("/api/feedback", {"sheet_id": sid})
+    assert resp.status == 200, resp.text
+    assert resp.json()["sheet"]["open_comments"] == 1
+
+    qid = desk.sheets()[0]["comments"][0]["id"]
+    _comment(desk, "resolve", sheet_id=sid, comment_id=qid, version=2)
+    assert desk.post("/api/feedback", {"sheet_id": sid}).status == 400

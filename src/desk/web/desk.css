@@ -984,6 +984,17 @@ body.stale #mug-body { animation: mug-alarm 3s ease-in-out infinite; }
   color: var(--pin);
   border-color: var(--pin);
 }
+/* A question's pin: the same ink, a ring instead of a disc, so that a thing
+   asked reads differently from a thing wanted. It stays on every later
+   version until the user resolves it. */
+.pin.question .pin-label,
+.pin-label.question {
+  background: var(--pin-hollow);
+  color: var(--pin);
+  border-color: var(--pin);
+  box-shadow: 0 0 0 1.5px var(--pin-hollow);
+}
+.pin.question.rect { border-style: dotted; }
 .pin.pending .pin-label { display: none; }
 .pin.pending.point::before {
   content: "";
@@ -1054,4 +1065,24 @@ body.stale #mug-body { animation: mug-alarm 3s ease-in-out infinite; }
 #comment-editor .hint { padding: 6px 0 0; }
 #comment-popover-head { font-size: 11px; color: var(--brass); letter-spacing: .04em; }
 #comment-popover-text { margin: 6px 0 8px; color: var(--ink); white-space: pre-wrap; word-break: break-word; }
+/* A question's thread: who said what, oldest first. The agent's replies are
+   the one text on the desk it wrote, and they are marked as such. */
+#comment-thread { margin: 0 0 8px; max-height: 40vh; overflow: auto; }
+#comment-thread[hidden] { display: none; }
+#comment-thread .reply { padding: 6px 0 0; border-top: 1px solid rgba(0, 0, 0, .25); margin-top: 6px; }
+#comment-thread .reply .who { font-size: 11px; color: var(--brass); letter-spacing: .04em; }
+#comment-thread .reply .what { color: var(--ink); white-space: pre-wrap; word-break: break-word; }
+#comment-reply { margin: 0 0 8px; }
+#comment-reply[hidden] { display: none; }
+#comment-reply textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  padding: 6px 8px;
+  font: inherit;
+  color: #2b2721;
+  background: var(--paper);
+  border: 1px solid var(--paper-edge);
+  border-radius: 3px;
+}
 .comment-actions { display: flex; gap: 6px; justify-content: flex-end; }

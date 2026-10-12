@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from desk import layout as layout_model
 from desk import render
-from desk.store import CommentError, PublishError, Store, is_under
+from desk.store import CommentError, PublishError, Store, is_open_on, is_under
 from desk.watcher import DEFAULT_DEBOUNCE, DEFAULT_POLL_INTERVAL, Watcher
 
 WEB_ROOT = Path(__file__).resolve().parent / "web"
@@ -270,7 +270,7 @@ class Desk:
     # -- comments ---------------------------------------------------------
 
     def comment(self, op, params: dict) -> dict:
-        """Add, resolve, or remove a comment on one sheet.
+        """Add, reply to, resolve, or remove a comment on one sheet.
 
         A comment is a record on the sheet, not layout: the event that goes
         out carries the sheet and nothing else, so every open page redraws
@@ -280,12 +280,17 @@ class Desk:
             sheet = self.store.add_comment(
                 params.get("sheet_id"), params.get("anchor"), params.get("text"), params.get("version")
             )
+        elif op == "reply":
+            sheet = self.store.reply_to_comment(
+                params.get("sheet_id"), params.get("comment_id"), params.get("author"), params.get("text"),
+                params.get("version"),
+            )
         elif op == "resolve":
             sheet = self.store.resolve_comment(params.get("sheet_id"), params.get("comment_id"), params.get("version"))
         elif op == "remove":
             sheet = self.store.remove_comment(params.get("sheet_id"), params.get("comment_id"))
         else:
-            raise BadRequest(f"comments needs an op of add, resolve or remove, not {op!r}")
+            raise BadRequest(f"comments needs an op of add, reply, resolve or remove, not {op!r}")
         payload = self.sheet_json(sheet)
         self.emit({"type": "sheet.changed", "sheet": payload})
         return payload
@@ -383,7 +388,9 @@ class Desk:
             # the page and the `desk` command never have to measure anything.
             "natural_size": self.store.natural_size(sheet["id"]),
             "comments": comments,
-            "open_comments": sum(1 for c in comments if c["resolved_at"] is None and c["version"] == latest),
+            # What is still waiting on the latest version: open comments made
+            # on it, and open questions made on it or before.
+            "open_comments": sum(1 for c in comments if is_open_on(c, latest)),
         }
 
     def comment_json(self, sheet: dict, comment: dict, number: int) -> dict:

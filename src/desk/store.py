@@ -299,6 +299,46 @@ def check_text(text) -> str:
     return text.strip()
 
 
+#: The tag that makes a comment a question. Typed first, in any case.
+QUESTION_TAG = "#question"
+
+#: Who can reply in a question's thread. "agent" is the one word an agent
+#: ever writes on the desk, and only here.
+AUTHORS = ("user", "agent")
+
+
+def check_comment(text) -> tuple[str, str]:
+    """Return `(kind, text)`: the kind a comment is, and its text without the
+    tag that said so. A comment that is only the tag has no question in it."""
+    text = check_text(text)
+    # Any whitespace ends the tag: the editor's Shift-Enter puts a newline
+    # after it as readily as a space.
+    head, *rest = text.split(None, 1)
+    if head.lower().rstrip(":,") == QUESTION_TAG:
+        if not rest or not rest[0].strip():
+            raise CommentError(f"a question needs some text after {QUESTION_TAG}")
+        return "question", rest[0].strip()
+    return "comment", text
+
+
+def check_author(author) -> str:
+    if author not in AUTHORS:
+        raise CommentError(f"a reply's author is one of {', '.join(AUTHORS)}, not {author!r}")
+    return author
+
+
+def is_open_on(comment: dict, version: int) -> bool:
+    """Whether a comment counts on a viewed version: open, and either made on
+    that version or a question made on it or an earlier one. A question
+    outlives new versions until the user resolves it; a plain comment does
+    not, since the figure it was about has been replaced."""
+    if comment["resolved_at"] is not None:
+        return False
+    if comment.get("kind") == "question":
+        return comment["version"] <= version
+    return comment["version"] == version
+
+
 
 class Store:
     """Owns sheet records, their versions, their content, and tombstones."""
@@ -577,15 +617,15 @@ class Store:
 
     def add_comment(self, sheet_id: str, anchor, text, version=None) -> dict:
         """Pin a comment on the viewed version (latest for legacy clients)."""
-        text = check_text(text)
+        kind, text = check_comment(text)
         anchor = check_anchor(anchor)
         with self._lock:
             sheet = self._live(sheet_id)
             viewed = self._viewed_version(sheet, version)
-            kind = Path(viewed["file"]).suffix.lstrip(".")
-            if anchor is not None and kind not in ANCHOR_KINDS:
+            file_kind = Path(viewed["file"]).suffix.lstrip(".")
+            if anchor is not None and file_kind not in ANCHOR_KINDS:
                 raise CommentError(
-                    f"a .{kind} sheet takes sheet-level comments only "
+                    f"a .{file_kind} sheet takes sheet-level comments only "
                     f"(no anchor): it is shown in an iframe, which has no stable natural size"
                 )
             taken = {c["id"] for c in sheet["comments"]}
@@ -595,13 +635,35 @@ class Store:
             sheet["comments"].append(
                 {
                     "id": cid,
+                    "kind": kind,
                     "version": viewed["n"],
                     "anchor": anchor,
                     "text": text,
                     "created_at": time.time(),
                     "resolved_at": None,
                     "resolved_version": None,
+                    "replies": [],
                 }
+            )
+            sheet["updated_at"] = time.time()
+            self._save()
+            return dict(sheet)
+
+    def reply_to_comment(self, sheet_id: str, comment_id, author, text, version=None) -> dict:
+        """Add to a question's thread. Only an open question has one: this is
+        the one place an agent writes on the desk, and it is answering."""
+        author = check_author(author)
+        text = check_text(text)
+        with self._lock:
+            sheet = self._live(sheet_id)
+            comment = self._comment(sheet, comment_id)
+            viewed = self._viewed_version(sheet, version)
+            if comment.get("kind") != "question":
+                raise CommentError(f"comment {comment_id!r} is not a question; only a question has a thread")
+            if comment["resolved_at"] is not None:
+                raise CommentError(f"question {comment_id!r} is resolved; nothing more goes in its thread")
+            comment["replies"].append(
+                {"author": author, "text": text, "version": viewed["n"], "created_at": time.time()}
             )
             sheet["updated_at"] = time.time()
             self._save()
@@ -741,12 +803,43 @@ def _readable_comment(record) -> dict | None:
     on = record.get("resolved_version")
     if isinstance(on, bool) or not isinstance(on, int) or on < 1 or resolved is None:
         on = None
+    # A comment from before there were questions is a plain comment.
+    kind = record.get("kind")
+    if kind not in ("comment", "question"):
+        kind = "comment"
+    replies = record.get("replies")
     return {
         "id": record["id"],
+        "kind": kind,
         "version": version,
         "anchor": anchor,
         "text": record["text"],
         "created_at": float(created) if ok else 0.0,
         "resolved_at": float(resolved) if resolved is not None else None,
         "resolved_version": on,
+        # Only a question has a thread; a damaged reply is dropped alone.
+        "replies": [
+            r for r in (_readable_reply(r) for r in (replies if isinstance(replies, list) else []))
+            if r is not None
+        ] if kind == "question" else [],
+    }
+
+
+def _readable_reply(record) -> dict | None:
+    if not isinstance(record, dict):
+        return None
+    if record.get("author") not in AUTHORS:
+        return None
+    if not isinstance(record.get("text"), str) or not record["text"].strip():
+        return None
+    version = record.get("version")
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        return None
+    created = record.get("created_at")
+    ok = isinstance(created, (int, float)) and not isinstance(created, bool)
+    return {
+        "author": record["author"],
+        "text": record["text"],
+        "version": version,
+        "created_at": float(created) if ok else 0.0,
     }

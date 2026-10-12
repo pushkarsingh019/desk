@@ -24,11 +24,21 @@ on, and the version it was resolved on.
 rectangle, on a point, or on the whole sheet. It is a record on the sheet,
 not layout, and it names the version it was made on. A comment is **open**
 until the user resolves it; it belongs to its original version and rides with the sheet through new versions,
-the trash, and a restart. Only the user writes one.
+the trash, and a restart. Only the user writes one. A comment is either a
+plain comment, which asks for a change, or a **question**.
 
-**Feedback** — the open comments on a sheet, read back by the agent with
-`desk feedback`: where each one is, in fractions, in pixels, and in words,
-and what it says. Feedback reaches the agent only when the user asks for it:
+**Question** — a comment the user began with `#question`: something asked
+about the figure rather than wanted of it. It is kept open across new
+versions, counted and shown on every version from the one it was asked on
+until the user resolves it, and it has a **thread**: the replies under it, in
+order, each by the user or by the agent. Only a question has a thread. The
+`#question` tag is not part of its text.
+
+**Feedback** — what is waiting on a sheet's latest version: the open
+comments made on it and the open questions asked on it or any earlier
+version. The agent reads it back with `desk feedback`: where each one is, in
+fractions, in pixels, and in words, what it says, and, for a question, its
+thread so far. Feedback reaches the agent only when the user asks for it:
 by typing `/desk feedback`, or by pressing **feedback** on the sheet, which
 wakes an agent holding `desk feedback --wait`. Resolved comments are not
 feedback.
@@ -94,14 +104,21 @@ Nothing auto-places, auto-tiles, or reflows.
 Every desk stays watched whether or not it is current; switching changes
 where the next sheet lands and what is on screen, and nothing else.
 
-**Resolve** — what the *user* does to a comment that has been dealt with. The
+**Resolve** — what the *user* does to a comment that has been dealt with, or
+a question that has been answered. The
 comment stays on the sheet, closed, naming the version that was on screen.
 Only the user resolves, and only the user removes; the agent never does either.
+
+**Answer** — what the *agent* does to an open question, with `desk answer`:
+one reply in its thread. The one thing an agent writes on the desk. It cannot
+answer a plain comment or a resolved question, and answering resolves
+nothing; the user follows up in the thread, or resolves it, on the page.
 
 **Export** — what the *user* does with `desk export` to take a sheet's
 comments, open and resolved, and its retained versions off the desk as a
 directory another agent can read without it. A read: it never changes the
-desk, and nothing in it is written by an agent.
+desk. The only words in it an agent wrote are its answers, in the threads
+of questions.
 
 ## Load-bearing rules
 
@@ -113,8 +130,10 @@ desk, and nothing in it is written by an agent.
 
 2. **Layout authority is exclusively the user's.** The agent cannot specify
    position, size, or grouping. Its authority ends at the inbox. The agent
-   may read feedback, but it still cannot put text on the desk: it never
-   writes, resolves, or removes a comment.
+   may read feedback, and it may answer a question in its thread, and that
+   is the whole of what it writes on the desk: it never adds, resolves, or
+   removes a comment, and its answer lands under the user's question, never
+   on the figure.
 
 3. **Updates never steal attention.** A sheet updating swaps its image and
    paints a brief highlight ring. No movement, no scroll, no focus change, no

@@ -13,6 +13,10 @@ not made, and a desk that is not running has none.
 versions to a directory another agent can open without the desk: the record
 of what the user said about a figure and what it looked like before and
 after. A read, like `feedback`.
+
+`desk answer` is the one write an agent has: a reply in the thread of an
+open question — a comment the user began with `#question`. It answers and
+nothing else; it cannot add, resolve, or remove a comment.
 """
 
 from __future__ import annotations
@@ -33,7 +37,7 @@ from pathlib import Path
 
 from desk.server import DEFAULT_PORT, resolve_host, tailscale_name
 from desk.store import ALLOWED_EXTENSIONS, FRAME_KINDS, check_origin, check_publishable
-from desk.store import PublishError, canonical_source_path, is_under
+from desk.store import PublishError, canonical_source_path, is_open_on, is_under
 
 #: How recently a file must have been touched to count as "produced in this
 #: session" when `/desk` is called with no argument.
@@ -487,6 +491,7 @@ def cmd_export(args) -> int:
                     {
                         "id": c["id"],
                         "number": c["number"],
+                        "kind": c.get("kind", "comment"),
                         "version": c["version"],
                         "resolved_version": c.get("resolved_version"),
                         "anchor": c["anchor"],
@@ -495,6 +500,7 @@ def cmd_export(args) -> int:
                         "text": c["text"],
                         "created_at": c["created_at"],
                         "resolved_at": c["resolved_at"],
+                        "replies": list(c.get("replies") or []),
                     }
                     for c in sheet["comments"]
                 ],
@@ -543,9 +549,15 @@ machine when it was not the exporting one). Each sheet has:
   sheet — and `pixels_on_version` is the same against the natural size of
   the version it was made on, when that could be read: pixels for an SVG or
   PNG, points from the top-left for a PDF. `location` is a
-  coarse word for the spot. `text` is what the user said.
+  coarse word for the spot. `text` is what the user said. `kind` is
+  `comment` or `question`: a question is one the user asked rather than
+  a change they wanted, and it stays open across versions until they
+  resolve it. `replies` is its thread, in order, each with `author`
+  (`user` or `agent`), `text`, and the `version` it was written on; a
+  plain comment has none.
 
-Only the user writes a comment, and only the user resolves one. A resolved
+Only the user writes a comment, and only the user resolves one. The agent
+writes in exactly one place: a reply in a question's thread. A resolved
 comment on version *a* with `resolved_version` *b* reads: the user pointed
 at this spot on v*a* and said this; by v*b* it was met. The agent's
 side — what was changed in the plotting code between the two — was never on
@@ -590,7 +602,7 @@ def feedback_path(path: str, directory: str | None) -> str:
 
 def feedback_for(sheet: dict) -> dict:
     """One sheet's open comments, each with where it is in every useful term."""
-    comments = [c for c in sheet.get("comments", []) if c.get("resolved_at") is None and c["version"] == sheet["version"]]
+    comments = [c for c in sheet.get("comments", []) if is_open_on(c, sheet["version"])]
     return {
         "source_path": sheet["source_path"],
         "name": sheet["name"],
@@ -612,6 +624,7 @@ def comment_for(sheet: dict, comment: dict) -> dict:
     return {
         "id": comment["id"],
         "number": comment["number"],
+        "kind": comment.get("kind", "comment"),
         "version": comment["version"],
         "retained": retained,
         "anchor": comment["anchor"],
@@ -619,6 +632,7 @@ def comment_for(sheet: dict, comment: dict) -> dict:
         "pixels_on_version": on_commented,
         "location": location_of(comment["anchor"]),
         "text": comment["text"],
+        "replies": list(comment.get("replies") or []),
     }
 
 
@@ -658,12 +672,18 @@ def format_feedback(report: dict) -> str:
         lines.append(
             f"  from {report['origin']} — a copy; the script that made it is not on this machine"
         )
-    about = f"  v{report['version']} · {_count(len(report['comments']), 'open comment')}"
+    questions = sum(1 for c in report["comments"] if c["kind"] == "question")
+    plain = len(report["comments"]) - questions
+    counts = [_count(plain, "open comment")] if plain or not questions else []
+    if questions:
+        counts.append(_count(questions, "open question"))
+    about = f"  v{report['version']} · " + " · ".join(counts)
     about += f" · {_size(size)} {_unit(report['kind'])}" if size else " · natural size not available"
     lines.append(about)
     for c in report["comments"]:
         made_on = f"on v{c['version']}" + ("" if c["retained"] else ", no longer retained")
-        lines.append(f"  #{c['number']}  {made_on} — {c['location']}")
+        what = "question " if c["kind"] == "question" else ""
+        lines.append(f"  #{c['number']}  {what}{made_on} — {c['location']}")
         a = c["anchor"]
         if a is not None:
             lines.append(f"      fractions: {_span(a, 1, 1, '{:.3f}', note=True)}")
@@ -680,6 +700,14 @@ def format_feedback(report: dict) -> str:
                 lines.append(f"      {_unit(report['kind'], long=True)} on v{c['version']}: {_pixel_span(on)}")
         for line in c["text"].splitlines() or [""]:
             lines.append(f"      {line}")
+        for reply in c["replies"]:
+            who = "you" if reply["author"] == "agent" else "user"
+            first, *rest = reply["text"].splitlines() or [""]
+            lines.append(f"      ↳ {who} on v{reply['version']}: {first}")
+            lines.extend(f"        {line}" for line in rest)
+        if c["kind"] == "question":
+            if not c["replies"] or c["replies"][-1]["author"] == "user":
+                lines.append(f"      (unanswered — run: desk answer {report['source_path']} {c['number']} \"...\")")
     return "\n".join(lines)
 
 
@@ -719,6 +747,59 @@ def _no_size(kind: str) -> str:
 
 def _count(n: int, noun: str) -> str:
     return f"{n} {noun}" + ("" if n == 1 else "s")
+
+
+def cmd_answer(args) -> int:
+    """Reply, as the agent, in the thread of an open question on one sheet.
+
+    The question is named by its number, the one `desk feedback` prints. This
+    is the one thing an agent writes on the desk, and it is only an answer:
+    a reply on a plain comment or a resolved question is refused by the desk,
+    and nothing here adds, resolves, or removes a comment. It never starts the
+    server, like every read: an answer to nobody is not worth starting it for.
+    """
+    base, state = running_desk("so there is nothing to answer")
+    sheets, _scope, wanted = sheets_in_scope(state, args.path, False, args.directory)
+    [sheet] = sheets
+    text = args.text.strip()
+    if not text:
+        raise SystemExit("desk: an answer needs some text")
+    comment = next((c for c in sheet["comments"] if c["number"] == args.number), None)
+    if comment is None:
+        raise SystemExit(f"desk: there is no comment #{args.number} on {wanted}")
+    if comment.get("kind") != "question":
+        raise SystemExit(
+            f"desk: #{args.number} on {wanted} is a comment, not a question; "
+            "act on it in the plotting code instead"
+        )
+    if comment["resolved_at"] is not None:
+        raise SystemExit(f"desk: question #{args.number} on {wanted} is resolved; the user is done with it")
+    body = json.dumps(
+        {
+            "op": "reply",
+            "sheet_id": sheet["id"],
+            "comment_id": comment["id"],
+            "author": "agent",
+            "text": text,
+            "version": sheet["version"],
+        }
+    ).encode()
+    request = urllib.request.Request(
+        base + "/api/comments", data=body, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            back = json.load(response)["sheet"]
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(f"desk: the desk refused the answer: {exc.read().decode(errors='replace').strip()}")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise SystemExit(f"desk: could not reach the desk at {base}: {exc}")
+    thread = next(c for c in back["comments"] if c["id"] == comment["id"])["replies"]
+    print(
+        f"answered question #{args.number} on {back['name']} v{back['version']} — "
+        f"{_count(len(thread), 'reply')} in its thread; the user resolves it when they are done"
+    )
+    return 0
 
 
 def cmd_status(args) -> int:
@@ -833,6 +914,18 @@ def main(argv=None) -> int:
         help="where to write the bundle (default: desk-export-<timestamp> in that directory); must be new or empty",
     )
     export.set_defaults(func=cmd_export)
+
+    answer = sub.add_parser("answer", help="reply in the thread of an open question the user pinned on a sheet")
+    answer.add_argument("path", help="the sheet's figure, as `desk feedback` printed it")
+    answer.add_argument("number", type=int, help="the question's number, as `desk feedback` printed it")
+    answer.add_argument("text", help="the answer")
+    answer.add_argument(
+        "--in",
+        dest="directory",
+        default=None,
+        help="the directory to resolve a relative path from (default: $DESK_CWD, then the cwd)",
+    )
+    answer.set_defaults(func=cmd_answer)
 
     sub.add_parser("status", help="report where the desk is and what is on it").set_defaults(func=cmd_status)
 

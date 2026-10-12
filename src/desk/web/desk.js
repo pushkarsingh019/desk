@@ -1383,7 +1383,15 @@ function fullscreenSheet() {
   if (!record) { fullscreenVersion = null; return sheet; }
   return { ...sheet, version: record.n, kind: record.kind, natural_size: record.natural_size,
     content_url: record.content_url, download_url: record.content_url + '?download',
-    open_comments: (sheet.comments || []).filter((c) => c.version === record.n && c.resolved_at === null).length };
+    open_comments: (sheet.comments || []).filter((c) => isOpenOn(c, record.n)).length };
+}
+
+/** The server's rule, repeated: a plain comment counts on the version it was
+ *  made on; an open question counts on that one and every later one. */
+function isOpenOn(comment, version) {
+  if (comment.resolved_at !== null) return false;
+  if (comment.kind === 'question') return comment.version <= version;
+  return comment.version === version;
 }
 
 const versionSelect = $('fullscreen-version');
@@ -1529,13 +1537,17 @@ function renderPins(sheet) {
   pinsInBar.textContent = '';
   if (pendingPin) pinsLayer.appendChild(pendingPin);
   for (const comment of sheet.comments || []) {
-    if (comment.resolved_at !== null || comment.version !== sheet.version) continue;
-    const hollow = comment.version !== sheet.version;
+    if (!isOpenOn(comment, sheet.version)) continue;
+    // A question made on an earlier version is still live here, not hollow:
+    // it is asked of the figure, whichever revision is up.
+    const question = comment.kind === 'question';
+    const hollow = !question && comment.version !== sheet.version;
     const label = document.createElement('button');
-    label.className = 'pin-label';
+    label.className = 'pin-label' + (question ? ' question' : '');
     label.dataset.commentId = comment.id;
-    label.textContent = hollow ? comment.number + '·v' + comment.version : comment.number;
-    label.title = (hollow ? 'made on v' + comment.version + ': ' : '') + comment.text;
+    label.textContent = (hollow ? comment.number + '·v' + comment.version : comment.number) + (question ? '?' : '');
+    label.title = (question ? 'question' + (comment.version !== sheet.version ? ', asked on v' + comment.version : '') + ': '
+      : hollow ? 'made on v' + comment.version + ': ' : '') + comment.text;
     label.addEventListener('click', (e) => {
       e.stopPropagation();
       showPopover(comment.id, label);
@@ -1547,7 +1559,7 @@ function renderPins(sheet) {
     }
     const pin = document.createElement('div');
     const a = comment.anchor;
-    pin.className = 'pin ' + (a.w > 0 || a.h > 0 ? 'rect' : 'point') + (hollow ? ' hollow' : '');
+    pin.className = 'pin ' + (a.w > 0 || a.h > 0 ? 'rect' : 'point') + (hollow ? ' hollow' : '') + (question ? ' question' : '');
     placePin(pin, a);
     pin.appendChild(label);
     pinsLayer.appendChild(pin);
@@ -1731,12 +1743,14 @@ function showPopover(commentId, at) {
   for (const el of pinsLayer.querySelectorAll('.pin.open')) el.classList.remove('open');
   const pin = at.closest('.pin');
   if (pin) pin.classList.add('open');
+  const question = comment.kind === 'question';
   const hollow = comment.version !== sheet.version;
   $('comment-popover-head').textContent =
-    '#' + comment.number + ' · ' +
-    (hollow ? 'made on v' + comment.version + ', now v' + sheet.version : 'v' + comment.version) +
+    '#' + comment.number + (question ? ' · question' : '') + ' · ' +
+    (hollow ? (question ? 'asked' : 'made') + ' on v' + comment.version + ', now v' + sheet.version : 'v' + comment.version) +
     (comment.anchor ? '' : ' · whole sheet');
   $('comment-popover-text').textContent = comment.text;
+  renderThread(comment);
   popoverEl.hidden = false;
   const r = at.getBoundingClientRect();
   const pad = 12;
@@ -1747,6 +1761,66 @@ function showPopover(commentId, at) {
   popoverEl.style.left = left + 'px';
   popoverEl.style.top = top + 'px';
 }
+
+/** A question's thread under its text, and a box to follow up in. The
+ *  agent's replies arrive through `desk answer`; the user's are typed here.
+ *  A plain comment has neither. */
+function renderThread(comment) {
+  const threadEl = $('comment-thread');
+  const replyEl = $('comment-reply');
+  threadEl.textContent = '';
+  const replies = comment.replies || [];
+  for (const reply of replies) {
+    const row = document.createElement('div');
+    row.className = 'reply';
+    const who = document.createElement('div');
+    who.className = 'who';
+    who.textContent = (reply.author === 'agent' ? 'agent' : 'you') + ' · v' + reply.version;
+    const what = document.createElement('div');
+    what.className = 'what';
+    what.textContent = reply.text;
+    row.append(who, what);
+    threadEl.appendChild(row);
+  }
+  threadEl.hidden = replies.length === 0;
+  replyEl.hidden = comment.kind !== 'question';
+  if (replyEl.hidden) replyText.value = '';
+}
+
+const replyText = $('comment-reply-text');
+
+async function saveReply() {
+  const text = replyText.value.trim();
+  if (!text || openCommentId === null || fullscreenId === null) return;
+  try {
+    const { sheet } = await apiPost('/api/comments', {
+      op: 'reply',
+      sheet_id: fullscreenId,
+      comment_id: openCommentId,
+      author: 'user',
+      text,
+      version: fullscreenSheet().version,
+    });
+    replyText.value = '';
+    changeInPlace(sheet);
+  } catch (err) {
+    console.error('reply', err);
+    await refresh();
+  }
+}
+
+// Like the editor: Enter sends, Shift-Enter breaks a line, Escape only
+// leaves the box.
+replyText.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    saveReply();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    replyText.blur();
+  }
+});
 
 function closePopover() {
   openCommentId = null;

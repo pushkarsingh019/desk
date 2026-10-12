@@ -39,6 +39,10 @@ Type `/desk` in Claude Code or Pi, `$desk` in Codex or T3 Code:
 /desk feedback --all                   # on every sheet on the desk
 ```
 
+From a shell, `desk answer path/to/figure.svg 2 "..."` is how the agent
+answers question #2 on that sheet; the `/desk` skill runs it for a comment
+the report marks as a question.
+
 Figures may be `.svg`, `.png`, `.pdf`, `.html`, or `.md`. The first three
 are shown as images and take pinned comments; a PDF is rendered to a picture
 for showing, and **download** still gives you the PDF. HTML and markdown are
@@ -60,11 +64,19 @@ so bare `/desk feedback` covers the ones made from the directory the agent is
 working in, newest first; `--all` is the whole desk. The same thing from a
 shell is `desk feedback [path] [--all] [--json]`.
 
-**Versions.** Each version shows only its own open comments. In fullscreen,
+**Questions.** Start a comment with `#question` when you want an answer
+rather than a change: "is this the raw trace or filtered?". A question
+stays on the sheet through every new version until you resolve it, its pin
+is a ring with a `?`, and the agent answers it in a thread under the pin
+instead of touching the code. You can follow up in the same thread from the
+pin's popover, and resolve it when you are done. That thread is the one
+place the agent writes on the desk.
+
+**Versions.** Each version shows only its own open comments; an open question shows on every version from the one it was asked on. In fullscreen,
 use the version selector to revisit older figures and their comments.
 **Start new version** copies the stored figure into a fresh version with no
 comments; earlier comments remain on their original versions, without being
-resolved or deleted. Agent feedback covers the latest version.
+resolved or deleted. Agent feedback covers the latest version, plus any open question.
 
 **Export.** Resolved comments stay on the sheet, and the version each was
 made on and resolved on stays in the store. `desk export [path] [--all]
@@ -91,7 +103,7 @@ up.
 | in fullscreen, **comment** or `c`, then drag a rectangle or click a point | pin a comment there; type, `Enter` saves, `Esc` cancels |
 | in fullscreen, **feedback** | ask the agent that made the figure to read its comments; if none is listening, the command is copied for you to paste |
 | in fullscreen, **download** | save the file exactly as it was published — the real SVG, PNG, or PDF, under its own name |
-| in fullscreen, click a pin | read the comment; **resolve** it when it is dealt with, or **remove** it |
+| in fullscreen, click a pin | read the comment; **resolve** it when it is dealt with, or **remove** it; on a question (`?`), read its thread and follow up |
 | `×` on a sheet, or drag it to the trash zone | throw it away |
 | click a sheet, then `Delete` (or `Backspace`) | throw it away |
 | **trash** in the corner | see what you threw away, and restore it |

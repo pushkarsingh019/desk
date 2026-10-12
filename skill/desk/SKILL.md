@@ -1,6 +1,6 @@
 ---
 name: desk
-description: Put a figure on the desk — the page where you look at figures — or read the comments the user pinned on one.
+description: Put a figure on the desk — the page where you look at figures — or read the comments and questions the user pinned on one, and answer the questions.
 disable-model-invocation: true
 argument-hint: "[feedback] [path/to/figure.svg]"
 allowed-tools: Bash(desk:*)
@@ -37,9 +37,12 @@ loop, and it is theirs to drive:
 5. The user looks again and resolves what is fixed. What is not stays open.
 
 You never close that loop yourself. **You never resolve, remove, edit, or
-write a comment.** You cannot — there is no command for it, and that is
+add a comment.** You cannot — there is no command for it, and that is
 deliberate: a comment is the user's judgement of the figure, and only the
-user says when it has been met.
+user says when it has been met. The one thing you write on the desk is an
+**answer** to a **question** — a comment the user began with `#question`,
+which the report marks as one — with `desk answer`. That goes in a thread
+under their question, never on the figure, and it resolves nothing.
 
 ## Presenting
 
@@ -149,6 +152,13 @@ text. "Where" comes three ways, and you should use all of them:
   `no longer retained`, the picture it was made on is gone, and the fractions
   and the current pixels are what you have.
 
+A comment marked `question` is not a change request: the user wants an
+answer, not a different figure. It stays open on every new version until
+the user resolves it, so it is in the report again and again until you have
+answered it, with `(unanswered — run: desk answer ...)` under it whenever
+the last word in its thread is the user's. Replies already in the thread
+are printed under the question, `you` being yours.
+
 `no open feedback under <directory>` means nothing you put up from here has
 a comment waiting. Say so and stop; do not widen to `--all` unless the user
 asks, because the rest of the desk is other work.
@@ -168,6 +178,26 @@ For each open comment, in order:
 4. **Tell the user to look at the desk and resolve what is fixed.** Say which
    comment numbers you addressed and how. Do not tell them it is fixed as if
    that were settled — they decide that, on the figure, by resolving.
+
+For each open **question**, instead:
+
+1. **Answer it**, from the code and the data, in a sentence or two:
+   ```
+   desk answer <path> <number> "Filtered: 300 Hz low-pass, then downsampled to 1 kHz."
+   ```
+   The path and number are the ones the report printed; quote the text,
+   and put `--` before it when it starts with a dash (`desk answer <path> 3 -- "-3 dB"`).
+   The answer appears in the thread under their pin, marked as yours.
+2. If the question also asks for a change ("is this log? make it linear"),
+   answer it *and* make the change, as above.
+3. Do not resolve it, and do not answer in the chat instead: they asked on
+   the figure, so they are looking at the figure. The user follows up in the
+   thread or resolves it when they are done; a follow-up comes back to you
+   as feedback, marked unanswered again.
+
+`desk answer` is refused on a plain comment, on a resolved question, and
+when the sheet has changed under you; in each case read the error and run
+`desk feedback` again.
 
 A comment you could not act on — because it asks for data you do not have, or
 you do not understand it — you report as such, by number, and leave open.

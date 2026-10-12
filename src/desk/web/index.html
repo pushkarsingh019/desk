@@ -78,12 +78,16 @@
   <div id="feedback-note" hidden></div>
   <div id="comment-hint" hidden>drag a rectangle or click a point — Enter for the whole sheet, Esc to cancel</div>
   <div id="comment-editor" hidden>
-    <textarea id="comment-text" rows="3" placeholder="What should change here?"></textarea>
+    <textarea id="comment-text" rows="3" placeholder="What should change here? Start with #question to ask instead"></textarea>
     <div class="hint">Enter saves · Shift-Enter for a new line · Esc cancels</div>
   </div>
   <div id="comment-popover" hidden>
     <div id="comment-popover-head"></div>
     <div id="comment-popover-text"></div>
+    <div id="comment-thread" hidden></div>
+    <div id="comment-reply" hidden>
+      <textarea id="comment-reply-text" rows="2" placeholder="Follow up in the thread"></textarea>
+    </div>
     <div class="comment-actions">
       <button id="comment-resolve" title="Done: the comment stays on the sheet as resolved">resolve</button>
       <button id="comment-remove" title="Take the comment off the sheet">remove</button>

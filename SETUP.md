@@ -91,7 +91,8 @@ desk status
 
 Prints the URL, the sheet counts, the data directory, and the log path. (The
 other commands are `desk present [path] [--to machine]`, `desk feedback
-[path] [--all] [--json]`, and `desk export [path] [--all] [--out DIR]`;
+[path] [--all] [--json]`, `desk answer <path> <n> "<text>"`, and `desk export
+[path] [--all] [--out DIR]`;
 `desk --help` lists them.) If the
 shell cannot find `desk`, call `~/.local/bin/desk` and tell the user their PATH
 is missing `~/.local/bin`.
@@ -132,7 +133,9 @@ Tell them, in this order:
    agent read them back and fix the code. Bare, it covers the figures made from
    the directory the agent is working in; `--all` is the whole desk. From a
    shell that is `desk feedback [path] [--all] [--json]`. They resolve a comment when it is dealt with;
-   the agent never does.
+   the agent never does. A comment that starts with `#question` is a question:
+   it stays open across new versions, and the agent answers it in a thread
+   under the pin with `desk answer` rather than changing the code.
 3b. That the sheet has a **feedback** button: after `/desk`, the agent waits
    for it, and pressing it starts the agent on the comments. If no agent is
    waiting the button copies the command instead, to paste in the chat. In
