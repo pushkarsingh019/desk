@@ -335,7 +335,17 @@ function clearEdges() {
 let viewTouched = false;
 let viewSaveTimer = null;
 
+/* How long the view must be still before the desk is redrawn at its new
+   scale. Moving, the surface is one picture the GPU slides and stretches,
+   which is what keeps a pinch smooth; still, it is drawn properly, which is
+   what keeps a figure sharp at 800%. See `#surface.moving` in desk.css. */
+const SETTLE_MS = 150;
+let settleTimer = null;
+
 function applyView() {
+  surface.classList.add('moving');
+  clearTimeout(settleTimer);
+  settleTimer = setTimeout(() => surface.classList.remove('moving'), SETTLE_MS);
   surface.style.transform =
     'translate(' + view.x + 'px, ' + view.y + 'px) scale(' + view.scale + ')';
   zoomReadout.textContent = Math.round(view.scale * 100) + '%';
@@ -1309,20 +1319,25 @@ fullscreenStage.addEventListener('pointerdown', (e) => {
   });
 });
 
+function zoomFullscreenAt(clientX, clientY, factor) {
+  closePopover();
+  const next = Math.min(MAX_SCALE * 4, Math.max(0.02, fullscreenView.scale * factor));
+  const k = next / fullscreenView.scale;
+  fullscreenView = {
+    scale: next,
+    x: clientX - (clientX - fullscreenView.x) * k,
+    y: clientY - (clientY - fullscreenView.y) * k,
+  };
+  applyFullscreenView();
+}
+
+// A plain wheel zooms the enlarged sheet; a pinch is handled with the desk's.
 fullscreenStage.addEventListener(
   'wheel',
   (e) => {
+    if (e.ctrlKey || e.metaKey) return;
     e.preventDefault();
-    closePopover();
-    const factor = e.ctrlKey || e.metaKey ? Math.exp(-e.deltaY * 0.01) : Math.exp(-e.deltaY * 0.0015);
-    const next = Math.min(MAX_SCALE * 4, Math.max(0.02, fullscreenView.scale * factor));
-    const k = next / fullscreenView.scale;
-    fullscreenView = {
-      scale: next,
-      x: e.clientX - (e.clientX - fullscreenView.x) * k,
-      y: e.clientY - (e.clientY - fullscreenView.y) * k,
-    };
-    applyFullscreenView();
+    zoomFullscreenAt(e.clientX, e.clientY, wheelZoom(wheelPixels(e).y, 0.0015));
   },
   { passive: false }
 );
@@ -1755,17 +1770,87 @@ async function commentOp(op) {
 $('comment-resolve').addEventListener('click', () => commentOp('resolve'));
 $('comment-remove').addEventListener('click', () => commentOp('remove'));
 
-// --- wheel, keys ----------------------------------------------------------
+// --- wheel, pinch, keys ---------------------------------------------------
+
+/** A wheel's travel in pixels, whether it counts in pixels, lines or pages. */
+function wheelPixels(e) {
+  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? window.innerHeight : 1;
+  return { x: e.deltaX * unit, y: e.deltaY * unit };
+}
+
+/* The most one wheel event may zoom. A trackpad pinch is a stream of small
+   steps and never reaches it; a mouse wheel's click is one big step, which
+   uncapped was a 2.7x lurch per click. */
+const MAX_WHEEL_ZOOM = Math.log(1.25);
+
+function wheelZoom(dy, rate) {
+  return Math.exp(Math.max(-MAX_WHEEL_ZOOM, Math.min(MAX_WHEEL_ZOOM, -dy * rate)));
+}
+
+/* Every pinch zooms whatever is up — the desk, or the sheet enlarged over it —
+   wherever on the page the fingers land. None is left to the browser: its own
+   pinch magnifies the whole page, inbox and buttons too, as a stretched
+   picture of it. */
+function pinchAt(clientX, clientY, factor) {
+  if (fullscreenEl.hidden) zoomAt(clientX, clientY, factor);
+  else zoomFullscreenAt(clientX, clientY, factor);
+}
+
+/* Safari reports a trackpad pinch not as a wheel but as gesture events, with
+   a scale that runs from 1 since the pinch began. `pinchScale` is that scale
+   at the last event, and null when no such pinch is in progress. */
+let pinchScale = null;
+
+window.addEventListener(
+  'gesturestart',
+  (e) => {
+    e.preventDefault();
+    pinchScale = e.scale;
+  },
+  { passive: false }
+);
+window.addEventListener(
+  'gesturechange',
+  (e) => {
+    e.preventDefault();
+    if (pinchScale === null || !e.scale) return;
+    const at = Number.isFinite(e.clientX)
+      ? { x: e.clientX, y: e.clientY }
+      : { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+    pinchAt(at.x, at.y, e.scale / pinchScale);
+    pinchScale = e.scale;
+  },
+  { passive: false }
+);
+window.addEventListener(
+  'gestureend',
+  (e) => {
+    e.preventDefault();
+    pinchScale = null;
+  },
+  { passive: false }
+);
+
+// Every other browser reports a pinch as a wheel with ctrl held.
+window.addEventListener(
+  'wheel',
+  (e) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    // A browser that also sends gesture events is zooming by them already.
+    if (pinchScale !== null) return;
+    pinchAt(e.clientX, e.clientY, wheelZoom(wheelPixels(e).y, 0.01));
+  },
+  { passive: false }
+);
 
 viewportEl.addEventListener(
   'wheel',
   (e) => {
+    if (e.ctrlKey || e.metaKey) return;
     e.preventDefault();
-    if (e.ctrlKey || e.metaKey) {
-      zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.01));
-    } else {
-      setView({ x: view.x - e.deltaX, y: view.y - e.deltaY, scale: view.scale });
-    }
+    const d = wheelPixels(e);
+    setView({ x: view.x - d.x, y: view.y - d.y, scale: view.scale });
   },
   { passive: false }
 );

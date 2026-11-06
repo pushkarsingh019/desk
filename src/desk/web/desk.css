@@ -192,8 +192,13 @@ button:active { transform: translateY(1px); }
   width: 0;
   height: 0;
   transform-origin: 0 0;
-  will-change: transform;
 }
+/* Promoted to its own layer only while the view is moving. The browser draws
+   a promoted layer once, at the scale it was promoted at, and every zoom after
+   that only stretches the picture — permanently promoted, an SVG at 800% was a
+   100% bitmap magnified eight times. desk.js lifts `moving` once the view has
+   been still for a moment, and everything is redrawn at the scale it is now. */
+#surface.moving { will-change: transform; }
 
 /* The slab. A child of the transformed surface, so it pans and zooms with the
    sheets for free. Its size in desk units is written by desk.js. */
