@@ -2,6 +2,8 @@
 
 A visuo-spatial sketchpad for agent-produced figures.
 
+[![Watch the Desk launch film, 86 seconds](docs/film.jpg)](https://github.com/pushkarsingh019/desk/releases/tag/launch-film)
+
 Your coding agent makes a plot. You type `/desk`. The figure appears on a web
 page you keep open — where you put it, at the size you made it. When the agent
 re-runs the script, the sheet updates in place, same position, same size, so
