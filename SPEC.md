@@ -309,7 +309,7 @@ from the bundle back into the desk, and the version-stepping UI. The `/desk` ski
 is the user's command, not part of the loop.
 
 **A question is the comment that is not feedback on the figure.** Story
-48. An experiment, on a branch, to test one observation: sometimes the user
+48. It rests on one observation: sometimes the user
 looking at a figure has nothing to fix, only something to ask, and the
 comment that carries the ask had the wrong lifetime. A plain comment is
 about the version it was made on, so a new version starts clean and
