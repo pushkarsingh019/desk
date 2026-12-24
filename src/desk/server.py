@@ -50,6 +50,21 @@ STATIC_TYPES = {
 }
 
 
+def _web_assets(root: Path) -> dict[str, Path]:
+    """Index only public, packaged files. Requests select a name from this index."""
+    return {
+        item.name: item
+        for item in root.iterdir()
+        if item.suffix.lower() in STATIC_TYPES
+        and not item.name.startswith(".")
+        and not item.is_symlink()
+        and item.is_file()
+    }
+
+
+WEB_ASSETS = _web_assets(WEB_ROOT)
+
+
 class BadRequest(ValueError):
     """A request the desk cannot act on as written.
 
@@ -1021,12 +1036,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _static(self, path: str):
         rel = "index.html" if path in ("/", "") else path.lstrip("/")
-        target = (WEB_ROOT / rel).resolve()
-        # is_relative_to, not a string prefix: "…/webbing" starts with "…/web".
-        if not target.is_relative_to(WEB_ROOT) or not target.is_file():
-            return self._error(404, f"no such file: {path}")
-        suffix = target.suffix.lower()
-        self._send(200, target.read_bytes(), STATIC_TYPES.get(suffix, "application/octet-stream"))
+        target = WEB_ASSETS.get(rel)
+        if target is None:
+            return self._error(404, "file not found")
+        try:
+            # Refuse a symlink even if the file changed since the index was built.
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as asset:
+                body = asset.read()
+        except OSError:
+            return self._error(404, "file not found")
+        self._send(200, body, STATIC_TYPES[target.suffix.lower()])
 
 
 class DeskServer(ThreadingHTTPServer):
