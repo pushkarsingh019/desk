@@ -957,13 +957,42 @@ def test_presenting_the_same_path_again_updates_it_rather_than_duplicating(desk,
     fig = figures / "fit.svg"
     fig.write_text(SVG.format(color="red"))
     run_desk("present", str(fig), port=desk.port, data_dir=desk.data_dir)
+    first = desk.sheet_for(fig)
+    assert first["version"] == 1
 
-    fig.write_text(SVG.format(color="blue"))
+    # An explicit present always appends a version. Keep the source unchanged
+    # here so the watcher cannot publish its own version while the CLI starts.
     proc = run_desk("present", str(fig), port=desk.port, data_dir=desk.data_dir)
 
     assert "fit.svg v2" in proc.stdout
     assert "updated in place" in proc.stdout
     assert len(desk.sheets()) == 1
+    assert desk.sheet_for(fig)["id"] == first["id"]
+
+
+def test_present_after_a_watched_edit_keeps_the_sheet_and_versions(desk, figures):
+    fig = figures / "fit.svg"
+    fig.write_text(SVG.format(color="red"))
+    run_desk("present", str(fig), port=desk.port, data_dir=desk.data_dir)
+    first = desk.sheet_for(fig)
+
+    fig.write_text(SVG.format(color="blue"))
+    desk.await_condition(
+        lambda state: any(
+            sheet["id"] == first["id"] and sheet["version"] == 2
+            for sheet in state["sheets"]
+        ),
+        what="the watcher to publish the edit before the next CLI call",
+    )
+    proc = run_desk("present", str(fig), port=desk.port, data_dir=desk.data_dir)
+
+    assert "fit.svg v3" in proc.stdout
+    assert "updated in place" in proc.stdout
+    assert len(desk.sheets()) == 1
+    current = desk.sheet_for(fig)
+    assert current["id"] == first["id"]
+    assert current["version"] == 3
+    assert desk.get(current["content_url"]).text == SVG.format(color="blue")
 
 
 def test_desk_present_starts_the_server_when_the_port_is_closed(tmp_path, figures, free_port):
