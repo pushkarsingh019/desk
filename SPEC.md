@@ -351,8 +351,8 @@ take a pinned comment. Self-contained HTML in a sandboxed iframe as the escape
 hatch. Markdown rendered server-side.
 
 **The desk is bounded.** 4800 × 3200 desk units on a featureless floor.
-Ticket 07 built an infinite canvas and story 9 originally asked for one, on the
-reasoning that the user should never run out of room. That was reversed once
+The first version had an infinite canvas and story 9 originally asked for one,
+on the reasoning that the user should never run out of room. That was reversed once
 the desk became literal: a surface seen from directly above has edges, and the
 coffee has to stand on something. Panning stops with at most 160px of floor
 showing, with no rubber-band — a bounce would imply the desk moved on its own,

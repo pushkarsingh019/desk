@@ -947,7 +947,7 @@ function beginMove(e, el, type) {
       // every drop would miss it.
       // Only a single sheet can be thrown away by dragging. A pile dropped
       // here just lands here: losing five figures to one gesture is not a
-      // thing ticket 10 asks for, and not a thing to infer.
+      // thing the user asked for, and not a thing to infer.
       const throwingAway = type !== 'pile' && overTrash(ev);
       held.delete(key);
       el.classList.remove('dragging');

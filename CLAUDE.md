@@ -8,14 +8,16 @@ was deliberately cut and why. Do not reintroduce cut features.
 
 Local files. One ticket per file under `.scratch/desk/issues/`, numbered in
 dependency order. Each declares its blockers. Work the **frontier**: any ticket
-whose blockers are all complete. Ticket 01 is the only one that can start
-immediately.
+whose blockers are all complete. A blocker with no file is complete.
 
-`.scratch/` is committed in this repo on purpose — the tickets travel with the
-code. Do not add it to `.gitignore`.
+Open tickets are committed on purpose — they travel with the code. Do not add
+`.scratch/` to `.gitignore`.
 
 Mark acceptance criteria as you complete them. Do not modify a ticket's
-blocking edges.
+blocking edges. When the last criterion is met, make sure `SPEC.md` records
+what was decided, then delete the ticket: git history keeps it. Do not cite a
+ticket by number in code or docs. Tickets 01 to 22 are done and deleted, so the
+next one is 23.
 
 ## Where this runs
 

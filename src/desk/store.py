@@ -799,7 +799,7 @@ def _readable_comment(record) -> dict | None:
         return None
     created = record.get("created_at")
     ok = isinstance(created, (int, float)) and not isinstance(created, bool)
-    # Stamped on resolve since ticket 21; a comment resolved before that has none.
+    # Stamped on resolve. A comment resolved before the store did that has none.
     on = record.get("resolved_version")
     if isinstance(on, bool) or not isinstance(on, int) or on < 1 or resolved is None:
         on = None

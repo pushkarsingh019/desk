@@ -1962,7 +1962,7 @@ def test_a_comment_keeps_the_version_it_was_made_on_past_the_cap(desk, figures):
 
 
 def test_a_comment_outlives_a_version_evicted_before_comments_held_one(desk, figures):
-    """Indexes written before ticket 21 can name a version that is gone."""
+    """An index from before the store held commented versions can name one that is gone."""
     fig, sheet = _sheet_with_svg(desk, figures)
     _comment(desk, "add", sheet_id=sheet["id"], anchor={"x": 0.9, "y": 0.1, "w": 0.1, "h": 0.1}, text="made on v1")
     fig.write_text(SVG.format(color="blue"))
@@ -1980,8 +1980,8 @@ def test_a_comment_outlives_a_version_evicted_before_comments_held_one(desk, fig
 
 
 def _forget_version(desk, sheet_id, n):
-    """What the store did to a commented version before ticket 21: drop the
-    record and the file, and leave the comment naming it."""
+    """What the store did before it held commented versions: drop the record
+    and the file, and leave the comment naming it."""
     index_path = desk.desk_dir / "sheets.json"
     index = _json.loads(index_path.read_text())
     for record in index["sheets"]:
@@ -2859,7 +2859,7 @@ def test_desk_export_keeps_the_versions_comments_name_and_lists_the_rest_as_not_
         fig.write_text(SVG.format(color=f"#{i:06x}"))
         desk.publish(fig)
     # v1 was made on, v4 resolved on: both held. v2 and v3 are gone. Then a
-    # comment from before ticket 21 naming a version the store no longer has.
+    # comment from before that rule, naming a version the store no longer has.
     desk.stop()
     _forget_version(desk, sheet["id"], 4)
     desk.start()

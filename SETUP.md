@@ -210,6 +210,10 @@ one directory per desk under `~/.desk/desks/`. A `~/.desk` from before there
 were several desks is moved into `desks/main/` the first time the new server
 starts.
 
+The skill runs only when the user types it. Claude Code and Pi read that from
+`disable-model-invocation: true` in `skill/desk/SKILL.md`; Codex and T3 Code
+read it from `skill/desk/agents/openai.yaml`.
+
 To run the server in the foreground instead — for a platform with no service,
 or to watch it start:
 

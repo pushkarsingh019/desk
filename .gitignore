@@ -9,3 +9,11 @@ __pycache__/
 .desk/
 sheets.json
 layout.json
+
+# `desk export` run from here writes the user's comments and figures here.
+desk-export-*/
+
+# The launch film's source, footage and renders: hundreds of MB. The finished
+# film is a GitHub release. Ignored is not disposable: nothing here is backed
+# up by git.
+video/
