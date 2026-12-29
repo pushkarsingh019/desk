@@ -4,7 +4,8 @@ version = "0.1.0"
 description = "A visuo-spatial sketchpad for agent-produced figures"
 requires-python = ">=3.11"
 dependencies = [
-    "markdown>=3.5",
+    "markdown-it-py>=4.1",
+    "mdit-py-plugins>=0.5",
     "pypdfium2>=5.14.0",
 ]
 

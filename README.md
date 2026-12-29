@@ -1,6 +1,7 @@
 # Desk
 
-A visuo-spatial sketchpad for agent-produced figures.
+A visuo-spatial sketchpad for what your agents make: figures, and the documents
+that go with them.
 
 [![Watch the Desk launch film, 86 seconds](docs/film.jpg)](https://github.com/pushkarsingh019/desk/releases/tag/launch-film)
 
@@ -45,10 +46,14 @@ From a shell, `desk answer path/to/figure.svg 2 "..."` is how the agent
 answers question #2 on that sheet; the `/desk` skill runs it for a comment
 the report marks as a question.
 
-Figures may be `.svg`, `.png`, `.pdf`, `.html`, or `.md`. The first three
-are shown as images and take pinned comments; a PDF is rendered to a picture
-for showing, and **download** still gives you the PDF. HTML and markdown are
-shown in a frame and take comments on the whole sheet only.
+A sheet may be an `.svg`, `.png`, `.pdf`, `.html`, or `.md`, and each is
+commented on as what it is. On a figure you drag a rectangle. On markdown, a
+page of HTML, or a PDF you select the words, and the agent is told the lines
+they are on, or the page. On an HTML page you can also click a thing — a
+button, a chart — or drag a rectangle on a picture in it. Anything else comes to the
+desk as HTML: ask for a React component built into one self-contained file and
+it runs on the desk, live and commentable. A page is one file: pictures it
+links to beside it on disk do not come with it, so have them put in the file.
 
 New sheets land in the **inbox**, the strip down the left edge. Drag one out and
 put it where you want it — nothing is ever placed for you. From then on the desk
@@ -57,9 +62,10 @@ sheet by itself.
 
 **Feedback.** When something is wrong with a figure, do not describe it —
 point at it. Double-click the sheet, press `c`, and drag a rectangle (or
-click a point) on the spot; type a few words; `Enter`. Then type `/desk
-feedback` and the agent reads your comments back with where each one is, in
-pixels and in words, fixes the plotting code, and re-runs it so the sheet
+click a point) on the spot; type a few words; `Enter`. In a document, select
+the words first, then press `c`. Then type `/desk
+feedback` and the agent reads your comments back with where each one is,
+fixes the plotting code or the document, and the sheet
 starts a new version. Select the earlier version to review and **resolve**
 its comments — the agent cannot write, resolve, or remove them. A desk holds many figures,
 so bare `/desk feedback` covers the ones made from the directory the agent is
@@ -74,11 +80,15 @@ instead of touching the code. You can follow up in the same thread from the
 pin's popover, and resolve it when you are done. That thread is the one
 place the agent writes on the desk.
 
-**Versions.** Each version shows only its own open comments; an open question shows on every version from the one it was asked on. In fullscreen,
-use the version selector to revisit older figures and their comments.
-**Start new version** copies the stored figure into a fresh version with no
-comments; earlier comments remain on their original versions, without being
-resolved or deleted. Agent feedback covers the latest version, plus any open question.
+**Versions.** A comment on a rectangle or a whole sheet shows on the version it
+was made on. A comment on words, or on a thing on a page, also shows on later
+versions until those words or that thing are changed, so an agent can fix a
+document one comment at a time. An open question shows on every version from the
+one it was asked on. In fullscreen, use the version selector to revisit older
+versions and their comments. On a figure or a PDF, **start new version** copies
+what is there into a fresh version, and leaves the comments on rectangles where
+they are, without resolving or deleting them. Agent feedback covers what is open
+on the latest version.
 
 **Export.** Resolved comments stay on the sheet, and the version each was
 made on and resolved on stays in the store. `desk export [path] [--all]
@@ -101,7 +111,9 @@ up.
 | drag its bottom-right corner | resize it |
 | drag one sheet onto another | make a pile |
 | click a pile | fan it open; click again to collapse |
-| double-click a sheet | fullscreen, with its own pan and zoom |
+| double-click a sheet | fullscreen: a figure pans and zooms, a document scrolls, and a pinch zooms either |
+| in a fullscreen document, select words, then `c` or the **comment** button beside them | comment on those words |
+| in a fullscreen document, click a number in the bar | go to that comment |
 | in fullscreen, **comment** or `c`, then drag a rectangle or click a point | pin a comment there; type, `Enter` saves, `Esc` cancels |
 | in fullscreen, **feedback** | ask the agent that made the figure to read its comments; if none is listening, the command is copied for you to paste |
 | in fullscreen, **download** | save the file exactly as it was published — the real SVG, PNG, or PDF, under its own name |

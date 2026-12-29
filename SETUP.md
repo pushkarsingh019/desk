@@ -129,8 +129,9 @@ Tell them, in this order:
 3. That presenting once is enough. The desk watches the file; re-running the
    script updates the sheet in place.
 3a. That they can pin comments on a figure — double-click it, press `c`, drag
-   a rectangle or click a point, type, `Enter` — and `/desk feedback` has the
-   agent read them back and fix the code. Bare, it covers the figures made from
+   a rectangle or click a point, type, `Enter`; in a document, select words and
+   press `c` — and `/desk feedback` has the
+   agent read them back and fix the code, or the document. Bare, it covers the figures made from
    the directory the agent is working in; `--all` is the whole desk. From a
    shell that is `desk feedback [path] [--all] [--json]`. They resolve a comment when it is dealt with;
    the agent never does. A comment that starts with `#question` is a question:

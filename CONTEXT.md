@@ -11,7 +11,8 @@ keep several, each with a name, and exactly one of them is **current**: the
 one the page shows and the one everything lands on. The first is called
 `main`.
 
-**Sheet** — one figure on the desk. A sheet has a position, a size, a z-order,
+**Sheet** — one file on the desk: a **figure** (SVG, PNG, a one-page PDF) or a
+**document** (markdown, HTML, a longer PDF). A sheet has a position, a size, a z-order,
 and an ordered list of versions. It is the unit the user drags, resizes, piles,
 and trashes.
 
@@ -20,12 +21,19 @@ again appends a version; it never creates a second sheet. The last 20 are
 retained, and so is any older one a comment names: the version it was made
 on, and the version it was resolved on.
 
-**Comment** — a note the user pins on a sheet, in the fullscreen view: on a
-rectangle, on a point, or on the whole sheet. It is a record on the sheet,
+**Comment** — a note the user pins on a sheet, in the fullscreen view, with an
+**anchor**. It is a record on the sheet,
 not layout, and it names the version it was made on. A comment is **open**
 until the user resolves it; it belongs to its original version and rides with the sheet through new versions,
-the trash, and a restart. Only the user writes one. A comment is either a
+the trash, and a restart. One on a passage or an element is also open on each
+later version until what it is on is gone. Only the user writes one. A comment is either a
 plain comment, which asks for a change, or a **question**.
+
+**Anchor** — what a comment is pinned to. A **box**: a rectangle of a figure
+or a PDF's page, or a point, which is a rectangle of no size. A **passage**:
+words the user selected, in a document or a PDF. An **element**: one thing on
+an HTML or markdown page, and a box on it. Or nothing, which is the whole
+sheet.
 
 **Question** — a comment the user began with `#question`: something asked
 about the figure rather than wanted of it. It is kept open across new
@@ -34,10 +42,10 @@ until the user resolves it, and it has a **thread**: the replies under it, in
 order, each by the user or by the agent. Only a question has a thread. The
 `#question` tag is not part of its text.
 
-**Feedback** — what is waiting on a sheet's latest version: the open
-comments made on it and the open questions asked on it or any earlier
-version. The agent reads it back with `desk feedback`: where each one is, in
-fractions, in pixels, and in words, what it says, and, for a question, its
+**Feedback** — what is waiting on a sheet's latest version: the comments and
+questions open on it. The agent reads it back with `desk feedback`: where each
+one is — the lines or the page of a passage, and its words; the fractions and
+pixels of a box — what it says, and, for a question, its
 thread so far. Feedback reaches the agent only when the user asks for it:
 by typing `/desk feedback`, or by pressing **feedback** on the sheet, which
 wakes an agent holding `desk feedback --wait`. Resolved comments are not

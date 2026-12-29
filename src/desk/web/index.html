@@ -21,10 +21,13 @@
 <body>
 
 <div id="viewport">
-  <div id="surface">
-    <!-- The desk itself: a real, bounded slab that pans and zooms with the
-         sheets, because it is a child of the same transformed element. -->
-    <div id="desktop"><div id="grain"></div><div id="lamp"></div></div>
+  <!-- The slide moves, and the surface on it is drawn: see zoom.js. -->
+  <div id="slide" class="slide">
+    <div id="surface">
+      <!-- The desk itself: a real, bounded slab that pans and zooms with the
+           sheets, because it is a child of the same transformed element. -->
+      <div id="desktop"><div id="grain"></div><div id="lamp"></div></div>
+    </div>
   </div>
 </div>
 
@@ -61,14 +64,18 @@
 </section>
 
 <div id="fullscreen" hidden>
-  <!-- The pins layer lives inside the holder, so it pans and zooms with the
-       figure; each pin counter-scales itself so it stays small at any zoom. -->
-  <div id="fullscreen-stage"><div id="fullscreen-holder"><div id="fullscreen-pins"></div></div></div>
+  <!-- The words of a PDF live inside the holder, so they pan and zoom with
+       it. The pins lie over it, the size of it, and so stay small themselves
+       at any zoom. -->
+  <div id="fullscreen-stage" tabindex="-1">
+    <div id="fullscreen-slide" class="slide"><div id="fullscreen-holder"><div id="fullscreen-words"></div></div></div>
+    <div id="fullscreen-pins"></div>
+  </div>
   <div id="fullscreen-bar">
     <span id="fullscreen-name"></span>
-    <span id="fullscreen-pins-sheet" title="Comments on the whole sheet"></span>
-    <select id="fullscreen-version" aria-label="Figure version"></select>
-    <button id="fullscreen-new-version" title="Copy this figure into a fresh version; keep comments on their original versions">start new version</button>
+    <span id="fullscreen-pins-sheet" title="Comments on this sheet"></span>
+    <select id="fullscreen-version" aria-label="Version"></select>
+    <button id="fullscreen-new-version" title="Copy this into a fresh version, and leave the comments on rectangles on this one">start new version</button>
     <button id="fullscreen-comment" title="Comment (c)">comment</button>
     <button id="fullscreen-feedback" title="Ask the agent to read the comments on this sheet" hidden>feedback</button>
     <button id="fullscreen-download" title="Download the file as it was published">download</button>
@@ -76,7 +83,8 @@
     <button id="fullscreen-close" title="Close (Esc)">close ×</button>
   </div>
   <div id="feedback-note" hidden></div>
-  <div id="comment-hint" hidden>drag a rectangle or click a point — Enter for the whole sheet, Esc to cancel</div>
+  <div id="comment-hint" hidden></div>
+  <button id="comment-selection" title="Comment on these words (c)" hidden>comment</button>
   <div id="comment-editor" hidden>
     <textarea id="comment-text" rows="3" placeholder="What should change here? Start with #question to ask instead"></textarea>
     <div class="hint">Enter saves · Shift-Enter for a new line · Esc cancels</div>
@@ -173,6 +181,8 @@
 
 <span id="connection" role="status" aria-live="polite" class="sr-only">Connected</span>
 
+<script src="/passage.js"></script>
+<script src="/zoom.js"></script>
 <script src="/desk.js"></script>
 </body>
 </html>

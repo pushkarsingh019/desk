@@ -5,8 +5,10 @@ tombstones, debounce. Nothing below this seam is tested directly.
 """
 
 import struct
+import zlib
 
-from conftest import PNG, SVG, pdf
+import pytest
+from conftest import PNG, SVG, paper, pdf
 
 
 # --- 01: walking skeleton -------------------------------------------------
@@ -657,7 +659,8 @@ def test_a_png_sheet_is_served_as_a_png(desk, figures):
 
 def test_a_pdf_sheet_is_shown_as_a_png_and_downloaded_as_the_pdf(desk, figures):
     # Shown as an image so that it has a natural box to pin comments on. The
-    # box is in the PDF's own points; the picture is rendered at 2 px per point.
+    # box is in the PDF's own points; the picture is sharp at any size a
+    # window shows it.
     fig = figures / "paper.pdf"
     fig.write_bytes(pdf((200, 100)))
     sheet = desk.publish(fig).json()["sheet"]
@@ -666,24 +669,236 @@ def test_a_pdf_sheet_is_shown_as_a_png_and_downloaded_as_the_pdf(desk, figures):
     shown = desk.get(sheet["content_url"])
     assert shown.headers["Content-Type"] == "image/png"
     assert shown.body.startswith(b"\x89PNG")
-    assert struct.unpack(">II", shown.body[16:24]) == (400, 200)
+    assert struct.unpack(">II", shown.body[16:24]) == (2600, 1300)
 
     taken = desk.get(sheet["download_url"])
     assert taken.headers["Content-Type"] == "application/pdf"
     assert taken.body == fig.read_bytes()
 
 
-def test_a_many_page_pdf_is_shown_as_its_pages_stacked(desk, figures):
+def test_a_many_page_pdf_is_shown_a_page_at_a_time_and_measured_as_a_stack(desk, figures):
     fig = figures / "supplement.pdf"
     fig.write_bytes(pdf((200, 100), (300, 50)))
     sheet = desk.publish(fig).json()["sheet"]
 
-    size = sheet["natural_size"]
-    assert size["w"] == 300
-    assert size["h"] > 150  # the pages, plus the paper between them
-    shown = desk.get(sheet["content_url"])
-    assert shown.status == 200
-    assert struct.unpack(">II", shown.body[16:24]) == (600, round(size["h"] * 2))
+    first, second = sheet["pages"]
+    assert first == {"y": 0, "w": 200, "h": 100}
+    assert (second["w"], second["h"]) == (300, 50)
+    assert second["y"] > 100, "some paper between them"
+    assert sheet["natural_size"] == {"w": 300, "h": second["y"] + 50}
+    assert sheet["history"][0]["pages"] == sheet["pages"], "as each version has its own"
+
+    def size(url):
+        shown = desk.get(url)
+        assert shown.status == 200 and shown.headers["Content-Type"] == "image/png"
+        return struct.unpack(">II", shown.body[16:24])
+
+    assert size(sheet["content_url"]) == (2600, 1300), "the first page is what lies on the desk"
+    assert size(sheet["content_url"] + "&page=1") == (2600, 1300)
+    assert size(sheet["content_url"] + "&page=2") == (2600, 434)
+    assert desk.get(sheet["content_url"] + "&page=3").status == 415
+    assert desk.get(sheet["content_url"] + "&page=two").status == 404
+
+
+def _pixels(body):
+    """The rows of a PNG the desk drew: eight-bit RGB, unfiltered."""
+    width, height = struct.unpack(">II", body[16:24])
+    size = struct.unpack(">I", body[33:37])[0]
+    raw = zlib.decompress(body[41 : 41 + size])
+    return width, height, [raw[y * (3 * width + 1) + 1 : (y + 1) * (3 * width + 1)] for y in range(height)]
+
+
+def test_part_of_a_pdf_page_is_drawn_at_the_size_it_is_looked_at(desk, figures):
+    # Zoomed in past the pixels of a page's picture, the desk asks for what is
+    # in the window: a box in the pixels of the page drawn that many across.
+    fig = figures / "paper.pdf"
+    fig.write_bytes(paper(["Cover."], ["Look closely at this."]))
+    sheet = desk.publish(fig).json()["sheet"]
+    page = sheet["content_url"] + "&page=2"
+
+    width, height, whole = _pixels(desk.get(page + "&part=6120,0,0,6120,900").body)
+    assert (width, height) == (6120, 900)
+    resp = desk.get(page + "&part=6120,700,560,2400,300")
+    width, height, part = _pixels(resp.body)
+
+    assert (width, height) == (2400, 300)
+    cut = [row[700 * 3 : 3100 * 3] for row in whole[560:860]]
+    furthest = max(abs(a - b) for row, same in zip(part, cut) for a, b in zip(row, same))
+    assert furthest <= 2, "the same pixels, cut out, but for rounding"
+    assert any(set(row) != {255} for row in part), "and there are words in it"
+    assert resp.headers["Cache-Control"] == "no-store", "it is of one moment's view"
+
+
+@pytest.mark.parametrize(
+    "part",
+    ["", "1,2,3", "100,0,0,ten,10", "100,0,0,-5,10", "100,0,0,0,10", "100,60,0,60,10", "100,0,125,10,10", "90000,0,0,90000,90000"],
+)
+def test_what_is_not_part_of_a_page_is_refused(desk, figures, part):
+    fig = figures / "paper.pdf"
+    fig.write_bytes(paper(["One."]))
+    sheet = desk.publish(fig).json()["sheet"]
+
+    refused = desk.get(sheet["content_url"] + "&part=" + part)
+
+    assert refused.status == 400 and "part" in refused.json()["error"]
+
+
+def test_a_part_that_runs_a_row_past_the_page_is_drawn_to_its_edge(desk, figures):
+    # The desk works out the height of a page from a size rounded to hundredths
+    # of a point, and for a figure 89 by 60 mm that can come out one too many.
+    fig = figures / "column.pdf"
+    fig.write_bytes(pdf((89 / 25.4 * 72, 60 / 25.4 * 72)))
+    page = desk.publish(fig).json()["sheet"]["content_url"]
+
+    foot = desk.get(page + "&part=4360,234,1120,3457,1820")
+
+    assert foot.status == 200, foot.text
+    assert struct.unpack(">II", foot.body[16:24]) == (3457, 1819)
+    assert desk.get(page + "&part=4360,234,1121,3457,1820").status == 400
+
+
+def test_a_pdf_with_a_page_missing_is_one_bad_sheet_and_not_a_dead_desk(desk, figures):
+    good, bad = figures / "good.svg", figures / "bad.pdf"
+    good.write_text(SVG.format(color="red"))
+    bad.write_bytes(paper(["One."], ["Two."]).replace(b"/Kids [4 0 R 6 0 R]", b"/Kids [4 0 R 9 0 R]"))
+    desk.publish(good)
+
+    published = desk.publish(bad)
+
+    assert published.status == 200, published.text
+    assert published.json()["sheet"]["natural_size"] is None
+    assert {sheet["name"] for sheet in desk.sheets()} == {"good.svg", "bad.pdf"}
+    sid = published.json()["sheet"]["id"]
+    assert desk.post("/api/trash", {"sheet_id": sid}).status == 200
+    assert [sheet["name"] for sheet in desk.sheets()] == ["good.svg"]
+
+
+def test_the_words_of_a_page_on_its_side_are_where_they_are_seen(desk, figures):
+    fig = figures / "landscape.pdf"
+    fig.write_bytes(paper(["Turned."]).replace(b"/MediaBox", b"/Rotate 90 /MediaBox"))
+    sheet = desk.publish(fig).json()["sheet"]
+    assert sheet["natural_size"] == {"w": 792, "h": 612}
+
+    [[line]] = desk.get(sheet["content_url"] + "&words").json()
+
+    # An inch from the top and left of the page is, turned, an inch from the
+    # right and the top, and the line runs down.
+    assert 0.88 < line["x"] < 0.92 and abs(line["y"] - 72 / 612) < 0.01
+    assert line["h"] > line["w"]
+
+
+def test_a_figure_that_is_animated_says_so(desk, figures):
+    # The desk shows small figures by a picture of each, and would stop these.
+    moving = {
+        "smil.svg": '<svg xmlns="http://www.w3.org/2000/svg"><rect><animateTransform dur="1s"/></rect></svg>',
+        "css.svg": '<svg xmlns="http://www.w3.org/2000/svg"><style>@keyframes a { to { x: 9px } }</style></svg>',
+        "still.svg": SVG.format(color="red"),
+    }
+    for name, svg in moving.items():
+        (figures / name).write_text(svg)
+        desk.publish(figures / name)
+    still = png(4, 4)
+    frames = b"\x00\x00\x00\x08acTL" + b"\x00\x00\x00\x02" + b"\x00" * 4
+    frames += zlib.crc32(frames[4:]).to_bytes(4, "big")
+    for name, data in (("still.png", still), ("two.png", still[:33] + frames + still[33:])):
+        (figures / name).write_bytes(data)
+        desk.publish(figures / name)
+
+    assert {sheet["name"]: sheet["moves"] for sheet in desk.sheets()} == {
+        "smil.svg": True,
+        "css.svg": True,
+        "still.svg": False,
+        "still.png": False,
+        "two.png": True,
+    }
+
+
+def test_the_words_of_a_pdf_come_with_where_they_are_on_the_page(desk, figures):
+    fig = figures / "paper.pdf"
+    fig.write_bytes(paper(["The first line.", "And a second."], ["Over the page."]))
+    sheet = desk.publish(fig).json()["sheet"]
+
+    first, second = desk.get(sheet["content_url"] + "&words").json()
+
+    assert [line["text"] for line in first] == ["The first line.", "And a second."]
+    assert [line["text"] for line in second] == ["Over the page."]
+    top = first[0]
+    assert abs(top["x"] - 72 / 612) < 0.01, "an inch from the left, as a fraction of the page"
+    assert 0.07 < top["y"] < 0.1 and 0 < top["h"] < 0.03 and 0.1 < top["w"] < 0.2
+    assert first[1]["y"] > top["y"]
+
+
+def test_a_line_that_ends_in_a_broken_word_is_a_line(desk, figures):
+    # PDFium marks that hyphen, and says nothing of the end of the line.
+    fig = figures / "paper.pdf"
+    fig.write_bytes(paper(["Their methods were more effec-", "tive at telling rhythms apart", "than ours."]))
+    sheet = desk.publish(fig).json()["sheet"]
+
+    [lines] = desk.get(sheet["content_url"] + "&words").json()
+
+    assert [line["text"] for line in lines] == [
+        "Their methods were more effec-", "tive at telling rhythms apart", "than ours."
+    ]
+    assert max(line["h"] for line in lines) < 0.03, "none of them two lines tall"
+    assert _in_file(desk, fig, _passage("more effec-\ntive at")) == {"unit": "page", "first": 1, "last": 1}
+
+
+def test_the_line_numbers_of_a_manuscript_are_not_its_words(desk, figures):
+    # One more sentence at the start changes all of them.
+    def numbered(*lines):
+        # Two spaces are as wide as a digit.
+        margin = [f"{'  ' if n < 10 else ''}{n}   " for n in range(1, len(lines) + 1)]
+        return paper(["Rhythms, a running title", "", "", "", *map("".join, zip(margin, lines))])
+
+    raised = ") Tj 5 Ts (3) Tj 0 Ts ("
+    written = [
+        "We fitted the rate of every neuron by maximum",
+        "likelihood estimation, and then took away the noise",
+        f"that all of them shared{raised}, as others have done before",
+        "us. It held for 12 of the 14 neurons, and it held again",
+        f"2 days later{raised}, when nothing else about them was the same.",
+        "",
+        "Of the rest we can say little. They were silent while",
+        f"the animal slept{raised}, and silent when it woke, and what they",
+        "do in between is for someone with more patience, or a",
+        f"longer probe{raised}, to find out. We looked at all of them twice",
+        "and wrote down what we saw each time without knowing",
+        "which of the two it was.",
+        "",
+    ]
+    said = ["Rhythms, a running title", *(line.replace(raised, "3") for line in written if line)]
+    fig = figures / "paper.pdf"
+    fig.write_bytes(numbered(*written))
+    sheet = desk.publish(fig).json()["sheet"]
+    [lines] = desk.get(sheet["content_url"] + "&words").json()
+    assert [line["text"] for line in lines] == said
+    assert min(line["x"] for line in lines[1:]) > 72 / 612 + 0.01, "nor is the number under the words"
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=_passage("by maximum\nlikelihood estimation"), text="which?")
+
+    fig.write_bytes(numbered("One line more than there was before, at the start.", *written))
+    assert desk.publish(fig).json()["sheet"]["open_comments"] == 1
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        ["Three aims:", "1 to record", "2 to fit", "3 to write", "and no more."],
+        ["Contents", *(f"{n} The part on {what}" for n, what in enumerate("abcdefgh", start=1))],
+        [f"{n} 4.2{n} 17.0 0.93" for n in range(1, 12)],
+        [f"{year} 6.02 31" for year in range(2001, 2009)],
+        ["#", *(f"{n} Washed twice in a buffer of salt and sugar" for n in range(1, 15))],
+        ["What we found", "", "", "", *(f"{n} The rate of every neuron falls with time" for n in range(1, 8))],
+    ],
+    ids=["a list", "contents", "a table with no heading", "years", "a table", "a slide"],
+)
+def test_numbers_that_count_something_are_words(desk, figures, page):
+    fig = figures / "paper.pdf"
+    fig.write_bytes(paper(page))
+    sheet = desk.publish(fig).json()["sheet"]
+
+    [lines] = desk.get(sheet["content_url"] + "&words").json()
+
+    assert [line["text"] for line in lines] == [line for line in page if line]
 
 
 def test_an_unreadable_pdf_fails_visibly_on_that_sheet_only(desk, figures):
@@ -699,7 +914,7 @@ def test_an_unreadable_pdf_fails_visibly_on_that_sheet_only(desk, figures):
     assert desk.get(sheet["download_url"]).body == fig.read_bytes()
 
 
-def test_a_self_contained_html_plot_is_served_verbatim_for_its_iframe(desk, figures):
+def test_a_self_contained_html_plot_is_served_whole_with_the_desks_script_after_it(desk, figures):
     plot = '<!doctype html><html><body><div id="plot"></div><script>window.x=1</script></body></html>'
     fig = figures / "plotly.html"
     fig.write_text(plot)
@@ -708,7 +923,11 @@ def test_a_self_contained_html_plot_is_served_verbatim_for_its_iframe(desk, figu
     resp = desk.get(sheet["content_url"])
 
     assert "text/html" in resp.headers["Content-Type"]
-    assert resp.text == plot
+    assert resp.text.startswith(plot)
+    added = resp.text[len(plot) :]
+    assert added.strip().startswith("<script>") and added.strip().endswith("</script>")
+    assert added.count("</script") == added.count("<script>"), "nothing in it closes it early"
+    assert desk.get(sheet["download_url"]).body == plot.encode(), "the file itself is untouched"
 
 
 def test_markdown_is_rendered_to_html_server_side(desk, figures):
@@ -729,6 +948,39 @@ def test_a_markdown_table_renders_as_a_table(desk, figures):
     sheet = desk.publish(fig).json()["sheet"]
 
     assert "<table>" in desk.get(sheet["content_url"]).text
+
+
+def test_markdown_is_read_the_way_agents_write_it(desk, figures):
+    fig = figures / "notes.md"
+    fig.write_text(
+        "Results so far:\n- a list with no blank line above\n  - nested by two spaces\n\n"
+        "Next:\n- [x] done\n- [ ] to do\n\n~~struck~~\n\n"
+        "1. a step\n   ```python\n   run(1 < 2)\n   ```\n\n"
+        "It holds.[^1]\n\n[^1]: The caveat.\n"
+    )
+    page = desk.get(desk.publish(fig).json()["sheet"]["content_url"]).text
+
+    assert "<p>Results so far:</p>\n<ul>" in page
+    assert page.count("<ul") == 3, "one of them inside another"
+    assert page.count('type="checkbox"') == 2
+    assert "<s>struck</s>" in page
+    assert "run(1 &lt; 2)" in page and "```" not in page
+    assert "The caveat." in page and "[^1]" not in page
+
+
+def test_markdown_keeps_what_a_report_is_made_of(desk, figures):
+    fig = figures / "report.md"
+    fig.write_text(
+        "[Method notes](#method-notes), [the paper](https://example.org)\n\n"
+        "## Method notes\n\n![fit](data:image/svg+xml;base64,PHN2Zy8+)\n\nWhere $a_b*c$ and $d*e_f$ hold.\n"
+    )
+    page = desk.get(desk.publish(fig).json()["sheet"]["content_url"]).text
+
+    assert '<h2 id="method-notes">' in page and 'href="#method-notes">' in page, "its contents lead somewhere"
+    assert page.count('target="_blank"') == 1, "and a link elsewhere does not replace the sheet"
+    assert '<img src="data:image/svg+xml;base64,PHN2Zy8+"' in page, "a figure in the file is shown"
+    assert "a_b*c" in page and "d*e_f" in page, "math is not taken for emphasis"
+    assert page.rstrip().endswith("</script>") and "desk-passage" in page, "and it can be commented on"
 
 
 def test_an_unreadable_file_fails_visibly_on_its_own_sheet(desk, figures):
@@ -1892,7 +2144,7 @@ def test_a_comment_is_a_record_on_the_sheet_not_layout(desk, figures):
     [record] = index["sheets"]
     [stored] = record["comments"]
     assert set(stored) == {
-        "id", "kind", "version", "anchor", "text", "created_at", "resolved_at", "resolved_version", "replies"
+        "id", "number", "kind", "version", "anchor", "text", "created_at", "resolved_at", "resolved_version", "replies"
     }
     assert stored["kind"] == "comment" and stored["replies"] == []
     assert stored["anchor"] is None
@@ -2077,20 +2329,349 @@ def test_a_pdf_takes_an_anchored_comment_in_fractions_of_its_point_box(desk, fig
     assert added.json()["sheet"]["natural_size"] == {"w": 200, "h": 100}
 
 
-def test_an_anchor_on_an_iframe_kind_is_refused_but_a_sheet_level_comment_is_not(desk, figures):
-    files = {"a.html": b"<p>hi</p>", "b.md": b"# hi\n"}
-    for name, data in files.items():
-        (figures / name).write_bytes(data)
-        sheet = desk.publish(figures / name).json()["sheet"]
-        assert sheet["natural_size"] is None, name
+BOX = {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}
+PASSAGE = {"quote": "hi", "before": "", "after": ""}
+ELEMENT = {"element": "<p>", "nth": 0, "text": "hi", "before": "", "after": "", "x": 0.5, "y": 0.5, "w": 0, "h": 0}
 
-        refused = _comment(desk, "add", sheet_id=sheet["id"], anchor={"x": 0, "y": 0, "w": 0, "h": 0}, text="here")
-        assert refused.status == 400, name
-        assert "sheet-level" in refused.json()["error"]
 
-        allowed = _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="everywhere")
-        assert allowed.status == 200, name
-        assert allowed.json()["sheet"]["open_comments"] == 1
+@pytest.mark.parametrize(
+    "name, data, takes, refuses",
+    [
+        ("a.svg", SVG.format(color="red").encode(), [BOX], [PASSAGE, ELEMENT]),
+        ("a.png", PNG, [BOX], [PASSAGE, ELEMENT]),
+        ("a.pdf", paper(["hi"]), [BOX, PASSAGE], [ELEMENT]),
+        ("a.html", b"<p>hi</p>", [PASSAGE, ELEMENT], [BOX]),
+        ("a.md", b"hi", [PASSAGE, ELEMENT], [BOX]),
+    ],
+)
+def test_each_kind_takes_the_anchors_that_mean_something_on_it(desk, figures, name, data, takes, refuses):
+    (figures / name).write_bytes(data)
+    sid = desk.publish(figures / name).json()["sheet"]["id"]
+
+    for anchor in [None, *takes]:
+        added = _comment(desk, "add", sheet_id=sid, anchor=anchor, text="here")
+        assert added.status == 200, added.text
+        assert added.json()["sheet"]["comments"][-1]["anchor"] == anchor
+    for anchor in refuses:
+        refused = _comment(desk, "add", sheet_id=sid, anchor=anchor, text="here")
+        assert refused.status == 400, anchor
+        assert "whole sheet" in refused.json()["error"], "it says what can be done instead"
+    assert desk.sheets()[0]["open_comments"] == 1 + len(takes)
+
+
+@pytest.mark.parametrize(
+    "anchor",
+    [
+        {**PASSAGE, "quote": ""},
+        {**PASSAGE, "quote": " \u2014 "},
+        {**PASSAGE, "quote": 7},
+        {**PASSAGE, "quote": "far too long " * 1000},
+        {**PASSAGE, "before": ["hi"]},
+        {**ELEMENT, "element": "p"},
+        {**ELEMENT, "nth": -1},
+        {**ELEMENT, "nth": 1.5},
+        {**ELEMENT, "after": 7},
+        {**ELEMENT, "x": 2},
+        {"element": "<p>", "nth": 0, "text": "hi"},
+    ],
+)
+def test_a_passage_or_an_element_that_says_nothing_is_refused(desk, figures, anchor):
+    (figures / "a.html").write_text("<p>hi</p>")
+    sid = desk.publish(figures / "a.html").json()["sheet"]["id"]
+
+    refused = _comment(desk, "add", sheet_id=sid, anchor=anchor, text="here")
+
+    assert refused.status == 400, refused.text
+    assert refused.json()["error"]
+    assert desk.sheets()[0]["comments"] == []
+
+
+def _in_file(desk, fig, anchor):
+    """Where the desk says an anchor is in the file it was made on."""
+    sid = desk.publish(fig).json()["sheet"]["id"]
+    added = _comment(desk, "add", sheet_id=sid, anchor=anchor, text="here")
+    assert added.status == 200, added.text
+    return added.json()["sheet"]["comments"][-1]["in_file"]
+
+
+def _passage(quote, before="", after=""):
+    return {"quote": quote, "before": before, "after": after}
+
+
+NOTES = """# Plan
+
+The first pass keeps **every guide** that
+clears [the filter](https://example.org/keeps).
+
+- one
+- two, with `x < y`
+
+It works. It works.
+
+| gene | effect |
+|------|-------:|
+| TP53 | 1.20 |
+
+It works.
+"""
+
+
+@pytest.mark.parametrize(
+    "quote, before, after, first, last",
+    [
+        ("every guide", "", "", 3, 3),
+        ("keeps every guide that clears the filter.", "", "", 3, 4),  # over markup and a line break
+        ("one\ntwo, with x < y", "", "", 6, 7),
+        ("TP53\t1.20", "", "", 13, 13),
+        ("It works.", "with x < y", "It works.", 9, 9),
+        ("It works.", "TP53 1.20", "", 15, 15),  # told apart by what is around it
+        ("words the file does not have", "", "", None, None),
+    ],
+)
+def test_a_passage_of_markdown_has_the_lines_it_is_written_on(desk, figures, quote, before, after, first, last):
+    fig = figures / "notes.md"
+    fig.write_text(NOTES)
+
+    lines = _in_file(desk, fig, _passage(quote, before, after))
+
+    assert lines == (first and {"unit": "line", "first": first, "last": last})
+
+
+def test_a_passage_or_an_element_of_html_has_the_line_it_is_written_on(desk, figures):
+    fig = figures / "app.html"
+    fig.write_text(
+        "<title>Dose</title>\n<p>Move the <b>slider</b> &amp; wait.</p>\n"
+        '<button id="go">Run</button>\n<p>one</p>\n<p>two</p>\n'
+        "<script>\ndocument.body.append('Made by a script')\n</script>\n"
+    )
+
+    assert _in_file(desk, fig, _passage("Move the slider & wait")) == {"unit": "line", "first": 2, "last": 2}
+    assert _in_file(desk, fig, _passage("Made by a script")) is None, "not words in the file, only in the code"
+    assert _in_file(desk, fig, {**ELEMENT, "element": '<button id="go">', "text": "Run"})["first"] == 3
+    assert _in_file(desk, fig, {**ELEMENT, "element": "<p>", "nth": 2, "text": "two"})["first"] == 5
+    assert _in_file(desk, fig, {**ELEMENT, "element": '<div class="made">', "text": ""}) is None
+
+
+@pytest.mark.parametrize(
+    "name, source, quote, line",
+    [
+        ("a.html", "<h2>Methods and data</h2>\n", "METHODS AND DATA", 1),  # in capitals by its style
+        ("a.html", "<p>a\n50 &mu;m scale bar</p>\n", "50 μm scale", 2),
+        ("a.md", "See\n\n<https://example.org/a> for more.\n", "https://example.org/a for more", 3),
+        ("a.md", "a\n\n[one](https://doi.org/10.1016/S0896(02)00820-6) and two\n", "one and two", 3),
+        ("a.md", "a\n\n" + "long " * 20 + "claim[^note] " + "after " * 20 + "\n\n[^note]: x\n",
+         "long " * 20 + "claim1 " + "after " * 20, 3),
+        ("a.md", "a\n\nevery animal.[^theta] It held\n\n[^theta]: x\n", "every animal. It held", 3),
+        ("a.md", "a\n\nSee [Smith et al.][smith] for the rig\n\n[smith]: https://example.org\n", "et al. for the rig", 3),
+        ("a.md", "a\n\nthe cell x[0][i] of it\n", "cell x[0][i] of", 3),  # stands for nothing
+        ("a.md", "Take $i<j$ and\n\nthe words after\n\n> it\n", "the words after", 3),  # no tag
+        ("a.md", 'a\n\nan <abbr title="x > y"\nclass=k>LFP</abbr> trace\n', "LFP trace", 4),
+    ],
+)
+def test_words_are_found_however_the_source_spells_them(desk, figures, name, source, quote, line):
+    fig = figures / name
+    fig.write_text(source)
+
+    assert _in_file(desk, fig, _passage(quote.strip())) == {"unit": "line", "first": line, "last": line}
+
+
+def test_a_file_full_of_what_is_nearly_markup_is_read_in_no_time(desk, figures):
+    fig = figures / "a.md"
+    notes = "".join(f"[^{n}]: x\n" for n in range(20_000))
+    fig.write_text("p <a" + "  b" * 400 + "\n\n" + "[x" * 400 + "\n\nthe words\n\n" + notes)
+
+    assert _in_file(desk, fig, _passage("the words"))["first"] == 5
+
+
+def test_a_thing_a_script_made_has_no_line(desk, figures):
+    # Its text is in the bundle, and here in the style too, but neither is
+    # where it is written.
+    fig = figures / "app.html"
+    fig.write_text("<style>\np { opacity: 0.5 }\n</style>\n<div id=root></div>\n<script>b('Run it', 0.5)</script>\n")
+
+    for text in ("Run it", "0.5"):
+        assert _in_file(desk, fig, {**ELEMENT, "element": '<b class="made">', "text": text}) is None
+
+
+def test_an_anchor_on_a_pdf_has_its_page(desk, figures):
+    fig = figures / "paper.pdf"
+    fig.write_bytes(paper(["The first page ends"], ["and the second begins.", "More."], ["The third."]))
+    sheet = desk.publish(fig).json()["sheet"]
+
+    assert _in_file(desk, fig, _passage("second begins")) == {"unit": "page", "first": 2, "last": 2}
+    assert _in_file(desk, fig, _passage("ends\nand the")) == {"unit": "page", "first": 1, "last": 2}
+    height = sheet["natural_size"]["h"]
+    box = {"x": 0.1, "y": (sheet["pages"][2]["y"] + 72) / height, "w": 0.1, "h": 10 / height}
+    assert _in_file(desk, fig, box) == {"unit": "page", "first": 3, "last": 3}
+
+
+def test_a_comment_on_words_counts_for_as_long_as_the_words_are_there(desk, figures):
+    # An agent works through the comments on a document one edit at a time,
+    # and every edit is a new version. The comments it has not reached yet are
+    # still waiting; the one it has rewritten is not.
+    fig = figures / "notes.md"
+    fig.write_text("alpha one\n\nbeta two\n")
+    sid = desk.publish(fig).json()["sheet"]["id"]
+    _comment(desk, "add", sheet_id=sid, anchor=_passage("alpha one"), text="rename")
+    _comment(desk, "add", sheet_id=sid, anchor=_passage("beta two"), text="cut")
+    _comment(desk, "add", sheet_id=sid, anchor=None, text="shorter")
+
+    fig.write_text("gamma one\n\nnew\n\nbeta two\n")
+    second = desk.publish(fig).json()["sheet"]
+    assert [c["open_on"] for c in second["comments"]] == [[1], [1, 2], [1]]
+    assert second["open_comments"] == 1
+    moved = second["comments"][1]
+    assert (moved["in_file"]["first"], moved["in_file_now"]["first"]) == (3, 5)
+
+    fig.write_text("alpha one\n")
+    third = desk.publish(fig).json()["sheet"]
+    assert [c["open_on"] for c in third["comments"]] == [[1], [1, 2], [1]], "gone is dealt with, even if it comes back"
+    assert third["open_comments"] == 0
+
+
+def test_a_comment_is_not_met_by_a_version_nobody_could_read(desk, figures):
+    # A script that takes its time leaves a file half written for a while, and
+    # the desk can take that for a version.
+    notes, fig = figures / "notes.md", figures / "paper.pdf"
+    for path, whole in ((notes, b"alpha one\n"), (fig, paper(["alpha one"]))):
+        path.write_bytes(whole)
+        sid = desk.publish(path).json()["sheet"]["id"]
+        _comment(desk, "add", sheet_id=sid, anchor=_passage("alpha one"), text="rename")
+        for data in (b"", whole):
+            path.write_bytes(data)
+            sheet = desk.publish(path).json()["sheet"]
+        [comment] = sheet["comments"]
+        assert comment["open_on"] == [1, 2, 3] and sheet["open_comments"] == 1
+
+
+def test_a_word_that_is_rewritten_is_gone_though_it_is_elsewhere_too(desk, figures):
+    fig = figures / "notes.md"
+    fig.write_text("The fit is fast on every machine.\n\n    # a fast fit\n\n| TP53 | 1.20 |\n|---|---|\n| MYC | 0.31 |\n")
+    sid = desk.publish(fig).json()["sheet"]["id"]
+    _comment(desk, "add", sheet_id=sid, anchor=_passage("fast", "The fit is", "on every machine."), text="how fast?")
+    _comment(desk, "add", sheet_id=sid, anchor=_passage("fast", "The fit is", "on every"), text="#question how fast?")
+    _comment(desk, "add", sheet_id=sid, anchor=_passage("TP53", "a fast fit", "1.20 MYC"), text="which?")
+
+    fig.write_text("It takes 3 s on every machine.\n\n    # a fast fit\n\n| TP53 | 1.44 |\n|---|---|\n| MYC | 0.29 |\n")
+    met, asked, unmet = desk.publish(fig).json()["sheet"]["comments"]
+
+    assert met["open_on"] == [1], "what is left is another one"
+    assert asked["open_on"] == [1, 2] and asked["in_file_now"] is None, "nor is the question sent there"
+    assert unmet["open_on"] == [1, 2] and unmet["in_file_now"]["first"] == 5, "the numbers by it are not it"
+
+
+def test_a_comment_on_a_thing_on_a_page_counts_for_as_long_as_the_thing_is_there(desk, figures):
+    fig = figures / "app.html"
+    fig.write_text('<h1>Dose</h1>\n<button class="go">Run</button>\n<canvas id="c"></canvas>\n')
+    sid = desk.publish(fig).json()["sheet"]["id"]
+    on = lambda tag, text: {**ELEMENT, "element": tag, "text": text}
+    _comment(desk, "add", sheet_id=sid, anchor=on('<button class="go">', "Run"), text="bigger")
+    _comment(desk, "add", sheet_id=sid, anchor=on('<canvas id="c">', ""), text="log scale")
+    _comment(desk, "add", sheet_id=sid, anchor=None, text="shorter")
+
+    fig.write_text('<h1>Dose</h1>\n<button class="go wide">Run</button>\n<canvas id="c"></canvas>\n')
+    second = desk.publish(fig).json()["sheet"]
+    assert [c["open_on"] for c in second["comments"]] == [[1, 2], [1, 2], [1]]
+
+    fig.write_text('<h1>Dose</h1>\n<button class="go wide">Start</button>\n<svg id="c"></svg>\n')
+    third = desk.publish(fig).json()["sheet"]
+    assert [c["open_on"] for c in third["comments"]] == [[1, 2], [1, 2], [1]]
+
+
+def test_a_chart_drawn_again_at_another_size_is_still_that_chart(desk, figures):
+    chart = '<svg width="{0}pt" height="300pt" viewBox="0 0 {0} 300" version="1.1"><path d="M0 0"/></svg>'
+    fig = figures / "report.html"
+    fig.write_text("<h2>Loss</h2>\n" + chart.format(400.8))
+    sid = desk.publish(fig).json()["sheet"]["id"]
+    tag = chart.format(400.8).split("<path")[0]
+    _comment(desk, "add", sheet_id=sid, anchor={**ELEMENT, "element": tag, "text": ""}, text="log scale")
+
+    fig.write_text("<h2>Loss</h2>\n" + chart.format(403.2))
+    assert desk.publish(fig).json()["sheet"]["comments"][0]["open_on"] == [1, 2]
+
+    fig.write_text("<h2>Loss</h2>\n<p>It fell.</p>\n")
+    assert desk.publish(fig).json()["sheet"]["comments"][0]["open_on"] == [1, 2]
+
+
+def test_a_comment_on_what_a_script_wrote_stays_until_it_is_resolved(desk, figures):
+    # The words are not in the file, so no version of the file can be seen to
+    # have lost them. A component built from React is all words like these.
+    fig = figures / "react.html"
+    fig.write_text("<div id=root></div><script>render('Saturates')</script>")
+    sid = desk.publish(fig).json()["sheet"]["id"]
+    _comment(desk, "add", sheet_id=sid, anchor=_passage("Saturates above ten"), text="says who?")
+    _comment(desk, "add", sheet_id=sid, anchor={**ELEMENT, "element": "<b>", "text": "Reset"}, text="bigger")
+
+    fig.write_text("<div id=root></div><script>render('Levels off')</script>")
+    second = desk.publish(fig).json()["sheet"]
+
+    assert [c["open_on"] for c in second["comments"]] == [[1, 2], [1, 2]]
+
+
+def test_comments_on_words_and_things_survive_a_restart(desk, figures):
+    fig = figures / "app.html"
+    fig.write_text("<p>hi</p>")
+    sid = desk.publish(fig).json()["sheet"]["id"]
+    for anchor in (PASSAGE, ELEMENT):
+        _comment(desk, "add", sheet_id=sid, anchor=anchor, text="keep me")
+    before = desk.sheets()[0]["comments"]
+
+    desk.restart()
+
+    assert desk.sheets()[0]["comments"] == before
+    assert [c["anchor"] for c in before] == [PASSAGE, ELEMENT]
+
+
+def test_a_box_on_a_pdf_stays_on_its_page_when_there_are_more_of_them(desk, figures):
+    # A question outlives the version it was asked on, and a paper that is
+    # built again is seldom the same length.
+    fig = figures / "paper.pdf"
+    fig.write_bytes(paper(["One."], ["Two."]))
+    sheet = desk.publish(fig).json()["sheet"]
+    top, height = sheet["pages"][1]["y"], sheet["natural_size"]["h"]
+    box = {"x": 0.5, "y": (top + 396) / height, "w": 0.1, "h": 79.2 / height}
+    asked = _comment(desk, "add", sheet_id=sheet["id"], anchor=box, text="#question why here?")
+    assert asked.json()["sheet"]["comments"][0]["moved"] == {}
+
+    fig.write_bytes(paper(["One."], ["Two."], ["Three."], ["Four."]))
+    longer = desk.publish(fig).json()["sheet"]
+    [comment] = longer["comments"]
+    now = comment["moved"]["2"]
+    assert comment["anchor"] == box, "the record is what was drawn"
+    assert abs(now["y"] * longer["natural_size"]["h"] - (top + 396)) < 0.01, "the same place on page 2"
+    assert comment["in_file_now"] == {"unit": "page", "first": 2, "last": 2}
+    assert "on v1 — page 2, " in _feedback(desk, cwd=figures).stdout
+
+    fig.write_bytes(paper(["One."]))
+    [comment] = desk.publish(fig).json()["sheet"]["comments"]
+    assert comment["moved"]["3"] is None and comment["in_file_now"] is None
+    assert "a page no longer in it (page 2 on v1)" in _feedback(desk, cwd=figures).stdout
+
+
+def test_a_box_on_a_pdf_keeps_its_part_of_a_page_that_changes_size(desk, figures):
+    fig = figures / "fig.pdf"
+    fig.write_bytes(pdf((800, 600)))
+    sid = desk.publish(fig).json()["sheet"]["id"]
+    _comment(desk, "add", sheet_id=sid, anchor={"x": 0.7, "y": 0.7, "w": 0.1, "h": 0.1}, text="#question why?")
+
+    fig.write_bytes(pdf((400, 300)))
+    [comment] = desk.publish(fig).json()["sheet"]["comments"]
+
+    assert comment["moved"]["2"] == pytest.approx({"x": 0.7, "y": 0.7, "w": 0.1, "h": 0.1})
+
+
+def test_desk_feedback_measures_a_box_on_a_pdf_where_it_is_now(desk, figures):
+    fig = figures / "fig.pdf"
+    fig.write_bytes(pdf((600, 800), (600, 800)))
+    sheet = desk.publish(fig).json()["sheet"]
+    box = {"x": 0.4, "y": 640 / sheet["natural_size"]["h"], "w": 0.1, "h": 80 / sheet["natural_size"]["h"]}
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=box, text="#question why?")
+
+    fig.write_bytes(pdf((600, 800)))
+    desk.publish(fig)
+    out = _feedback(desk, cwd=figures).stdout
+
+    assert "y 0.800–0.900" in out and "points on v2: x 240–300, y 640–720 (of 600×800)" in out
 
 
 def test_a_comment_on_a_trashed_sheet_is_refused(desk, figures):
@@ -2241,6 +2822,88 @@ def test_desk_feedback_reports_every_open_comment_with_where_it_is(desk, figures
     assert "done already" not in out, "resolved comments are not feedback"
     assert str(quiet) not in out, "a sheet with nothing open is not reported"
     assert "in the trash" not in out and str(binned) not in out
+
+
+def test_desk_feedback_says_where_in_the_file_words_are(desk, figures):
+    fig = figures / "notes.md"
+    fig.write_text(NOTES)
+    sid = desk.publish(fig).json()["sheet"]["id"]
+    _comment(desk, "add", sheet_id=sid, anchor=_passage("keeps every guide that clears the filter."), text="which filter?")
+    _comment(desk, "add", sheet_id=sid, anchor=_passage("TP53 1.20"), text="#question from which run?")
+
+    out = _feedback(desk, cwd=figures).stdout
+    assert "#1  on v1 — lines 3–4" in out
+    assert "“keeps every guide that clears the filter.”" in out
+    assert "which filter?" in out
+    assert "line 13" in out and "“TP53 1.20”" in out
+    assert "fractions" not in out and "pixels" not in out
+
+    fig.write_text("# Plan\n\nA line more.\n" + NOTES[7:].replace("1.20", "1.50"))
+    desk.publish(fig)
+    moved = _feedback(desk, cwd=figures).stdout
+    assert "lines 5–6 (lines 3–4 on v1)" in moved
+    assert "words no longer in it" in moved
+
+    report = _json.loads(_feedback(desk, "--json", cwd=figures).stdout)
+    comment = report["sheets"][0]["comments"][0]
+    assert comment["in_file"] == {"unit": "line", "first": 5, "last": 6}
+    assert comment["in_file_on_version"] == {"unit": "line", "first": 3, "last": 4}
+
+
+def test_desk_feedback_says_which_thing_on_a_page(desk, figures):
+    fig = figures / "app.html"
+    fig.write_text('<h1>Dose</h1>\n<button id="go">Run</button>\n<div id="root"></div>\n<script>go()</script>\n')
+    sid = desk.publish(fig).json()["sheet"]["id"]
+    _comment(desk, "add", sheet_id=sid, anchor={**ELEMENT, "element": '<button id="go">', "text": "Run"}, text="bigger")
+    _comment(desk, "add", sheet_id=sid, anchor=_passage("Half-life 4 h"), text="from where?")
+
+    out = _feedback(desk, cwd=figures).stdout
+
+    assert '#1  on v1 — line 2, <button id="go">, centre' in out and "“Run”" in out
+    assert "a script puts them on the page" in out and "“Half-life 4 h”" in out
+
+
+def test_desk_feedback_tells_one_inlined_picture_from_another(desk, figures):
+    # They are all alike as far as their tags are kept.
+    fig = figures / "report.md"
+    fig.write_text("".join(f"![]({'data:image/png;base64,' + 'iVBOR' * 60 + str(n)})\n\n" for n in range(3)))
+    sid = desk.publish(fig).json()["sheet"]["id"]
+    tag = '<img src="data:image/png;base64,' + "iVBOR" * 60
+    _comment(desk, "add", sheet_id=sid, anchor={**ELEMENT, "element": tag[:200], "nth": 1, "text": ""}, text="bigger")
+
+    out = _feedback(desk, cwd=figures).stdout
+
+    assert '#1  on v1 — number 2 of its kind on the page, <img src="data:image/png…, centre' in out
+    assert "iVBOR" not in out
+
+
+def test_half_an_emoji_does_not_take_the_whole_report_with_it(desk, figures):
+    # The page keeps the first so many characters, and counts an emoji as two.
+    fig = figures / "app.html"
+    fig.write_text("<p>all good</p>\n")
+    sid = desk.publish(fig).json()["sheet"]["id"]
+    _comment(desk, "add", sheet_id=sid, anchor={**ELEMENT, "element": "<p>", "text": "all good \ud83d"}, text="is it?")
+
+    proc = _feedback(desk, cwd=figures)
+
+    assert proc.returncode == 0, proc.stderr
+    assert "“all good”" in proc.stdout and "is it?" in proc.stdout
+
+
+def test_desk_feedback_says_which_page_of_a_pdf_and_where_on_it(desk, figures):
+    fig = figures / "paper.pdf"
+    fig.write_bytes(paper(["One."], ["Two is here."]))
+    sheet = desk.publish(fig).json()["sheet"]
+    top, height = sheet["pages"][1]["y"], sheet["natural_size"]["h"]
+    box = {"x": 306 / 612, "y": (top + 396) / height, "w": 61.2 / 612, "h": 79.2 / height}
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=box, text="crop this")
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=_passage("Two is here."), text="is it?")
+
+    out = _feedback(desk, cwd=figures).stdout
+
+    assert "#1  on v1 — page 2, middle right" in out or "#1  on v1 — page 2, centre" in out, out
+    assert "points on page 2: x 306–367, y 396–475 (of 612×792)" in out, "of that page, not of the stack"
+    assert "#2  on v1 — page 2" in out and "“Two is here.”" in out
 
 
 def test_desk_feedback_json_is_the_same_report_as_one_object(desk, figures):
@@ -2694,6 +3357,12 @@ def test_desk_feedback_wait_says_when_nobody_asked_and_exits_zero(desk, figures)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "waited 1.2 seconds and nobody asked for feedback"
 
+    fig, _ = _sheet_with_svg(desk, figures)
+    after_the_path = _feedback(desk, "--wait", str(fig), "0.02", cwd=figures)
+    assert after_the_path.stdout.strip() == "waited 1.2 seconds and nobody asked for feedback"
+    two = _feedback(desk, "--wait", str(fig), "other.svg", cwd=figures)
+    assert two.returncode == 1 and "one path" in two.stderr
+
 
 def test_desk_feedback_wait_with_a_path_hears_that_sheet_only(desk, figures):
     fig, sheet = _sheet_with_svg(desk, figures)
@@ -2702,7 +3371,7 @@ def test_desk_feedback_wait_with_a_path_hears_that_sheet_only(desk, figures):
     _comment(desk, "add", sheet_id=other["id"], anchor=None, text="not mine")
     runs = {}
     thread = _threading.Thread(
-        target=lambda: runs.setdefault("proc", _feedback(desk, "--wait", "1", "--json", str(fig), cwd=figures)),
+        target=lambda: runs.setdefault("proc", _feedback(desk, "--json", "--wait", str(fig), cwd=figures)),
         daemon=True,
     )
     thread.start()
@@ -2801,7 +3470,7 @@ def test_desk_export_writes_every_comment_and_version_another_agent_can_read(des
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.splitlines() == [str(out), "1 sheet, 2 comments, 2 version files"]
     manifest = _read_manifest(out)
-    assert manifest["schema"] == 1
+    assert manifest["schema"] == 2
     assert manifest["desk"] == "main"
     assert manifest["under"] == str(figures)
     [sheet] = manifest["sheets"]
@@ -2826,7 +3495,7 @@ def test_desk_export_writes_every_comment_and_version_another_agent_can_read(des
     assert open_["number"] == 2 and open_["anchor"] is None and open_["resolved_version"] is None
     assert open_["resolved_at"] is None and open_["location"] == "whole sheet"
     assert set(resolved) == {
-        "id", "number", "kind", "version", "resolved_version", "anchor", "location",
+        "id", "number", "kind", "version", "resolved_version", "anchor", "in_file", "location", "page",
         "pixels_on_version", "text", "created_at", "resolved_at", "replies",
     }
     assert "# A desk export" in (out / "README.md").read_text()
@@ -2846,6 +3515,20 @@ def test_desk_export_writes_a_pdf_as_the_pdf_that_was_published(desk, figures, t
     assert "1 version file" in proc.stdout, proc.stdout
     exported = next(out.rglob("v1.pdf"))
     assert exported.read_bytes() == fig.read_bytes()
+
+
+def test_desk_export_measures_a_box_on_the_page_it_is_on(desk, figures, tmp_path):
+    fig = figures / "paper.pdf"
+    fig.write_bytes(pdf((200, 100), (200, 100)))
+    sheet = desk.publish(fig).json()["sheet"]
+    box = {"x": 0.5, "y": (sheet["pages"][1]["y"] + 25) / sheet["natural_size"]["h"], "w": 0, "h": 0}
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=box, text="here")
+
+    assert _export(desk, "--out", str(tmp_path / "out"), cwd=figures).returncode == 0
+    [comment] = _read_manifest(tmp_path / "out")["sheets"][0]["comments"]
+
+    assert comment["page"] == {"number": 2, "w": 200, "h": 100}
+    assert comment["pixels_on_version"] == {"x": 100, "y": 25, "w": 0, "h": 0}
 
 
 def test_desk_export_keeps_the_versions_comments_name_and_lists_the_rest_as_not_retained(desk, figures, tmp_path):
@@ -3180,6 +3863,24 @@ def test_desk_feedback_reports_questions_with_their_thread_across_versions(desk,
         ("agent", "millivolts, from the amplifier"), ("user", "then say\nmV")
     ]
     assert sheet["comments"][1]["kind"] == "comment" and sheet["comments"][1]["replies"] == []
+
+
+def test_an_answer_finds_its_question_though_another_comment_went(desk, figures):
+    # The agent read "#2" in a report, and the user has been busy since.
+    fig, sheet = _sheet_with_svg(desk, figures)
+    for text in ("a title", "#question is this raw?", "#question which animal?"):
+        comments = _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text=text).json()["sheet"]["comments"]
+    _comment(desk, "remove", sheet_id=sheet["id"], comment_id=comments[0]["id"])
+    _comment(desk, "remove", sheet_id=sheet["id"], comment_id=comments[2]["id"])
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="#question which mouse?")
+    desk.restart()
+
+    assert _answer(desk, str(fig), "2", "Yes.", cwd=figures).returncode == 0
+    assert _answer(desk, str(fig), "3", "Number 7.", cwd=figures).returncode != 0, "that one was removed"
+
+    raw, mouse = desk.sheets()[0]["comments"]
+    assert (raw["number"], [r["text"] for r in raw["replies"]]) == (2, ["Yes."])
+    assert (mouse["number"], mouse["replies"]) == (4, [])
 
 
 def test_desk_answer_refuses_what_is_not_an_open_question(desk, figures):

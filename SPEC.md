@@ -95,6 +95,7 @@ agent iterates.
 46. As a scientist, I want a **download** button on the sheet I am looking at that gives me the file exactly as it was published — the real SVG, PNG, or PDF, not a screenshot — so that the figure I approved on the desk is the one that goes into the slide or the manuscript.
 47. As a scientist, I want to type `desk export` and get a directory holding every comment I ever pinned on my figures, open and resolved, with the figure as it was when I pinned each one and as it was when I resolved it, so that what I said about a hundred plots is a record I can hand to a different agent to learn from, or distil into a skill, rather than something that evaporated with the chat.
 48. As a scientist, I want to pin a **question** on a figure — a comment that starts with `#question` — that stays on it through every new version until I resolve it, and to get the agent's answer back in a thread under it, so that "is this the raw trace or filtered?" is asked where I am looking and answered where I asked, rather than being wiped by the next re-run or buried in the chat.
+49. As a scientist, I want markdown, PDFs, and HTML pages read and commented on as what they are — at a size I can read, by selecting the words I mean — so that a plan or a manuscript gets on the desk what a plot gets, and the agent gets a line number rather than a rectangle.
 
 ## Implementation Decisions
 
@@ -130,7 +131,7 @@ dropped: it existed only for iPad Safari, mobile is out of scope, and the
 - *Store* — owns the content store and sheet records. Publishing copies the file
   in (never references it in place) and appends a version. Owns trash,
   tombstones, and the comments on a sheet. Retains the last 20 versions per
-  sheet, plus any older one a comment names; no UI exposes them.
+  sheet, plus any older one a comment names.
 - *Layout* — owns desk state: position, size, z-order, pile membership, inbox
   membership, home viewport. Pure state transitions, persisted as JSON.
 - *Watcher* — watches source paths that have been published at least once,
@@ -192,20 +193,17 @@ the `main` desk on first start, moved, not copied.
 sidecar the "Deferred, not rejected" note below asked the store to leave room
 for, and it needed no migration. The anchor is a rectangle in fractions of
 the content's natural box, a point being a rectangle of zero size and the
-whole sheet being no anchor at all; nothing the browser measured is stored,
+whole sheet being no anchor at all, or it is words, or a thing on a page
+(story 49, below); nothing the browser measured is stored,
 so a pin lands on the same spot of a new version, and a comment made on a
-sheet sent from elsewhere stays here. Iframe kinds — HTML and markdown — take
-sheet-level comments only: an iframe eats pointer events and has no stable
-natural size. A PDF was an iframe kind until that restriction was felt as a
-bug: a figure saved as PDF took no pin. It is now rendered to a PNG on the
-server and shown as an image, so it has a natural box — in the PDF's own
-points, a many-page file being its pages stacked — and takes anchored
-comments like an SVG does; **download** still returns the PDF itself. A new
-version resolves nothing and starts with a clean comment view: only open
-comments made on the viewed version show as pins. The fullscreen version
+sheet sent from elsewhere stays here. A PDF's natural box is in its own
+points, a many-page file being its pages stacked. A new
+version resolves nothing and starts with a clean comment view: only
+comments open on the viewed version show as pins. The fullscreen version
 selector revisits retained figure revisions and their comments. **Start new
-version** copies the latest stored figure into a fresh revision, keeping all
+version** copies the latest stored figure into a fresh revision, keeping its
 comments on their original versions; it rejects a stale latest-version number.
+Markdown and HTML do not have it, since their comments go with their words.
 Adding and resolving from the page names the version being viewed. Badges
 and agent feedback count only open comments on the latest version.
 A version a comment names is not evicted while the comment
@@ -217,13 +215,16 @@ over a figure": small numbered circles and a thin outline, in fullscreen
 only. On the desk a sheet shows only a count of its open comments on its
 paper margin. What stayed cut: agent-authored text and replies, except
 the one case of a question's thread below (story 48); freehand (an agent
-cannot read a squiggle); and a version-stepping UI.
+cannot read a squiggle). A comment keeps the number it was given, and no other
+on its sheet is ever given that one: the agent answers by number, and the user
+may have removed something since the agent read them.
 
 **Feedback is read, never pushed.** `desk feedback [path] [--all] [--json]`
 prints every open comment on one sheet, or on the sheets the agent put up,
 with where each one is three ways: a cell of a three-by-three grid in words, the anchor as
 fractions, and the anchor in pixels against the current version — and
-against the version it was made on while that is retained. The pixels come
+against the version it was made on while that is retained. Words are given as
+themselves, with their lines or their page instead (story 49). The pixels come
 from a natural size the server reads from the stored bytes at report time
 (PNG from the IHDR chunk; SVG from `width`/`height` when they are plain
 pixels, otherwise the `viewBox`, which is the coordinate system an agent
@@ -278,9 +279,8 @@ with `?download`, which answers with `Content-Disposition: attachment`.
 Nothing is rendered or resampled on the way out: markdown comes back as
 markdown, not as the page the sheet shows, and an unreadable file comes
 back as its own bytes, not the error page. It shows on every sheet, sent
-ones included — a copy is what the user wants to take away. Fullscreen
-shows the latest version, so that is what downloads; the version-stepping
-UI stays cut.
+ones included — a copy is what the user wants to take away. What downloads is
+the version on screen.
 
 **Export is the user's record of the critique, off the desk.** Story 47.
 Comments are the only thing on the desk that are a judgement rather than a
@@ -304,8 +304,8 @@ a file it does not have: a version named by a comment from before this rule
 is listed with `retained: false`. What is not in the bundle is the agent's
 half — the change to the plotting code between the two versions — which
 was never on the desk; that lives in whatever ran the agent. What stays
-cut: agent-authored text beyond its answers in question threads, a channel
-from the bundle back into the desk, and the version-stepping UI. The `/desk` skill does not mention export; it
+cut: agent-authored text beyond its answers in question threads, and a channel
+from the bundle back into the desk. The `/desk` skill does not mention export; it
 is the user's command, not part of the loop.
 
 **A question is the comment that is not feedback on the figure.** Story
@@ -318,8 +318,7 @@ wrong for "is this the raw trace?", which the next re-run would hide
 unanswered. So a comment the user begins with `#question` is stored with
 `kind: "question"`, the tag stripped, and one rule changes for it: it is
 open on the version it was asked on and every later one, until the user
-resolves it. That one predicate (`is_open_on`, in the store, and repeated
-once on the page) gives the badge, the feedback button, `present`'s third
+resolves it. That one predicate (`open_on`, in the store) gives the badge, the feedback button, `present`'s third
 line, and the report. A question has a `replies` thread, and the thread is
 the one place an agent writes on the desk: `desk answer <path> <n> "..."`
 posts `{"op": "reply", "author": "agent"}`, which the desk refuses on a
@@ -334,6 +333,55 @@ agent-authored text anywhere else, the agent resolving anything, and
 threads on plain comments — a change request is met in the plotting code,
 not discussed.
 
+**A document is commented on by its words.** Story 49. The desk was built
+for figures, and a rectangle is the right way to point at one. It is the
+wrong way to point at a sentence: a page has no fixed size to take a fraction
+of, and "x 0.12–0.80" tells an agent nothing about a markdown file. So a
+comment on markdown, HTML, or a PDF can be pinned to a *passage* — the words
+selected, with a few from either side to tell one occurrence from another —
+and on a page, to an *element*, for the chart or the button that has no words.
+The server finds the passage in the stored file and reports it as lines, or
+as a page of a PDF. It compares letters and digits alone, since that is all
+the page and its source agree on, and does so when asked rather than when
+the comment is made, so the page never says where anything is, only what was
+selected. Words a script wrote are in no line, and the report says so.
+
+*Which versions it is open on.* A plain comment belongs to the version it was
+made on. On a document that rule would lose comments: an agent edits the file
+itself, one comment at a time, and each edit is a version, so the first fix
+would hide the rest. A plain comment on a passage or an element is therefore
+also open on each later version until what it is on is gone, which is what a
+change to it looks like; a chart with no words that is drawn again at another
+size is the same chart. Once gone it stays gone. What a script wrote was never
+in the file, so no version of the file can be seen to have lost it, and a
+comment on that is open until the user resolves it. One on a box or a whole
+sheet behaves as it always has. A question's box on a PDF keeps to its page,
+wherever a new version puts that page, and goes if the page does. The server
+decides all of this (`open_on` and `moved`, on every comment) and the page
+repeats nothing.
+
+*Reading.* Enlarged, a figure is fitted to the window and the wheel zooms it.
+A document is read: from the top, a readable width, the wheel scrolls, a pinch
+zooms. A PDF is shown a page to a picture, each fetched as it comes into view,
+with its words laid unseen over it to be selected. The line numbers down the
+margin of a manuscript are not among its words, or one more sentence would
+change what every comment below it is on. Every comment on a document, and on
+words anywhere, is also a number in the bar, which goes to it. A version that
+arrives while a comment is being written waits until it is written. On the desk
+a PDF is its first page, and its margin says how many more there are.
+
+*Across the fence.* A page in a frame keeps an origin of its own, so that
+nothing an agent makes can reach the desk; that also stops the desk seeing
+what was selected in it. The server adds a script (`frame.js`) to the end of
+each page it shows in a frame, which reports the selection and draws the pins.
+An element is found again by what it says or by its opening tag, since a page
+restyles a button and draws a chart to the size of its window; and of several
+by the words either side of it, then by where it was among the others of its
+kind, since a page gains a card, and `failed` moves from one row to the next.
+The desk treats what it hears as coming from a stranger: no message can save,
+change, or remove a comment, and none is told what a comment says. The file
+in the store, a download, and an export never have the script in them.
+
 **Trash tombstones the path.** A trashed path stops being watched and will not
 be re-created by a subsequent file change. An explicit `/desk` on that path
 clears the tombstone and brings it back. Zombie sheets were identified as the
@@ -345,10 +393,29 @@ authority ends at the inbox.
 
 **Rendering.** SVG and PNG as `<img>` — resolution-independent, and twenty
 sheets stay smooth where inline SVG would mean 100k DOM nodes for a single dense
-scatter. PDF rasterised server-side with pdfium (`pypdfium2`) to a PNG and shown
-the same way: the browser's own PDF viewer only runs in an iframe, which cannot
-take a pinned comment. Self-contained HTML in a sandboxed iframe as the escape
-hatch. Markdown rendered server-side.
+scatter. PDF rasterised server-side with pdfium (`pypdfium2`), a PNG to a page,
+and shown the same way: the browser's own PDF viewer cannot take a pinned
+comment. Self-contained HTML in a sandboxed iframe as the escape
+hatch, and markdown rendered server-side into another, as GitHub's flavour,
+which is what agents write. A content URL names the rendering as well as the
+version, because it is cached for a year and the renderer is not.
+
+**Zooming is stretched, then drawn.** Drawing a desk of scientific figures takes
+a third of a second, and no zoom is smooth at that. Stretching the last drawing
+of it takes nothing, and goes soft. So the desk, and an enlarged sheet, is two
+elements (`zoom.js`): the outer one is moved and stretched every frame, and what
+is on it is drawn again at the scale it is seen at — while the view is moving,
+as often as goes unnoticed, and always when it stops. Then drawing is made
+quick. Each figure on the desk is shown by a picture of itself, taken once in a
+few sizes, until it is seen larger than 100%, when the figure takes over; there
+are only ever a few of those in the window. A figure waits for its picture
+rather than being drawn once for the screen and again for that. The pictures are
+not drawn on the GPU, which is many times quicker and in Safari draws dense
+lines too bold: a figure that looks wrong is worse than one that is late. An SVG
+or a PNG that is animated has no picture, which would stop it. A page of a PDF is a
+picture to begin with, so when it is looked at closer than that has pixels for,
+the part of it in view is asked for again at the size it is seen at, and laid
+over it. A PNG has the pixels it came with and no more.
 
 **The desk is bounded.** 4800 × 3200 desk units on a featureless floor.
 The first version had an infinite canvas and story 9 originally asked for one,
@@ -454,7 +521,8 @@ Deliberately cut during design, each for a stated reason:
 - **Read-back / acknowledgement.** Cut as "the agent learns nothing about whether the user looked", and reversed in one direction only: story 44, then story 45. The agent can read the user's comments when the user asks it to (`/desk feedback`, a `desk present` that reports open comments, or the feedback button on the sheet, which wakes a `desk feedback --wait`). What stays cut: the agent still learns nothing about whether the user looked, nothing reaches it unasked, and it cannot acknowledge or resolve. It can reply in exactly one place, a question's thread (story 48).
 - **Annotation and two-way feedback.** Cut as "storage should not preclude it later, but no code now", and reversed once the desk had proved it gets used: story 43. What stays cut is agent-authored text, save one kind — the agent never writes, resolves, or removes a comment, and replies only to a question, in its thread (story 48) — freehand drawing, and painting over a figure, except for the pins themselves.
 - **Directory watching, watch registry, drop directory, inbox flood caps.** All obsoleted by implicit path watching.
-- **Version-stepping UI.** Versions are stored; no interface exposes them until one is actually wanted.
+- **A renderer for each format.** `.jsx`, `.ipynb`, `.docx`, and so on. A React component is source, not something to look at: showing one needs node, a bundler, and props the desk cannot invent. The agent that wrote it can build it into one HTML file, and an HTML sheet takes comments on its words and elements (story 49). The same goes for anything else: a new format is welcome as HTML.
+- **A document viewer's furniture.** No outline, thumbnails, search, or comment sidebar, no typeset equations and no coloured code. The words are readable, selectable, and commentable; the rest is an editor's job.
 - **Cross-machine watching.** A desk watches files on its own disk only. Sending (`--to`) puts a *copy* on another desk, updated when it is sent again and not before; the relay that would forward every version was cut as the zombie the trash exists to prevent. This narrows the original cut of "multi-machine publishing", reversed for one case: one person's figure on another person's desk.
 - **3D and volumetric viewers.**
 

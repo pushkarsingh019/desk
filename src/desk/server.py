@@ -22,13 +22,14 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from desk import layout as layout_model
 from desk import render
-from desk.store import CommentError, PublishError, Store, is_open_on, is_under
+from desk.store import CommentError, PublishError, Store, is_under
 from desk.watcher import DEFAULT_DEBOUNCE, DEFAULT_POLL_INTERVAL, Watcher
 
 WEB_ROOT = Path(__file__).resolve().parent / "web"
@@ -36,6 +37,19 @@ DEFAULT_PORT = 7777
 #: The longest one feedback wait is held open. The command re-asks.
 WAIT_TIMEOUT = 60.0
 DEFAULT_DATA_DIR = Path.home() / ".desk"
+
+#: What every page shown in a frame has added to its end. The frame is an
+#: origin of its own, so the desk cannot see into it; this is how the page in
+#: it says what the user selected, and is told which comments to mark. Inline,
+#: so that it is cached with the page and costs no request of its own.
+FRAME_SCRIPT = b"".join(
+    b"\n<script>" + (WEB_ROOT / name).read_bytes() + b"</script>" for name in ("passage.js", "frame.js")
+)
+
+#: Which rendering a content URL is of. A versioned URL is cached for a year,
+#: so whatever decides what comes back from one has to be part of it, or a
+#: browser goes on showing the desk before the last upgrade.
+RENDERING = hashlib.sha256(Path(render.__file__).read_bytes() + FRAME_SCRIPT).hexdigest()[:8]
 
 #: Tailscale hands out addresses from the CGNAT range.
 _TAILSCALE_RANGE = re.compile(r"^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.")
@@ -106,13 +120,16 @@ class Desk:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.store = Store(self.root)
-        self._pdf_cache: dict[tuple[str, str], bytes] = {}
+        self._pdf_cache: dict[tuple[str, int], bytes] = {}
         self._pdf_lock = threading.Lock()
         self.layout_path = self.root / "layout.json"
         self._layout_lock = threading.RLock()
         self.layout = self._load_layout()
         self._reconcile()
         self._emit = emit
+        # Held while a sheet is described and that is sent: whatever a page is
+        # told last has to be what is so.
+        self._telling = threading.Lock()
         # Agents waiting for the user to ask for feedback: each a queue of
         # one, with the scope it listens for. Nothing here is persisted — a
         # waiter is a held connection, and it ends with the connection.
@@ -185,18 +202,18 @@ class Desk:
             if not known:
                 self.layout = layout_model.add_sheet(self.layout, sheet["id"])
                 self._save_layout()
-        payload = self.sheet_json(sheet)
-        if known:
-            self.emit({"type": "sheet.version", "sheet": payload})
-        else:
-            self.emit(
-                {
-                    "type": "sheet.created",
-                    "sheet": payload,
-                    "layout": self.layout_json(),
-                    "geometry": self.geometry_json(),
-                }
-            )
+        with self._told(sheet["id"]) as payload:
+            if known:
+                self.emit({"type": "sheet.version", "sheet": payload})
+            else:
+                self.emit(
+                    {
+                        "type": "sheet.created",
+                        "sheet": payload,
+                        "layout": self.layout_json(),
+                        "geometry": self.geometry_json(),
+                    }
+                )
         return payload
 
     # -- trash ------------------------------------------------------------
@@ -291,9 +308,19 @@ class Desk:
             sheet = self.store.remove_comment(params.get("sheet_id"), params.get("comment_id"))
         else:
             raise BadRequest(f"comments needs an op of add, reply, resolve or remove, not {op!r}")
-        payload = self.sheet_json(sheet)
-        self.emit({"type": "sheet.changed", "sheet": payload})
+        with self._told(sheet["id"]) as payload:
+            self.emit({"type": "sheet.changed", "sheet": payload})
         return payload
+
+    @contextmanager
+    def _told(self, sheet_id: str):
+        """A sheet as it is now, to be sent before anyone sends a later one. The
+        first look is for what takes long and is then remembered, as the words
+        of a dense PDF are, so that nobody waits for it to be told of a sheet
+        whose words are known."""
+        self.sheet_json(self.store.get(sheet_id))
+        with self._telling:
+            yield self.sheet_json(self.store.get(sheet_id))
 
     # -- feedback ---------------------------------------------------------
 
@@ -346,11 +373,9 @@ class Desk:
 
     def sheet_json(self, sheet: dict) -> dict:
         versions = [v["n"] for v in sheet["versions"]]
-        latest = versions[-1] if versions else 0
-        comments = [
-            self.comment_json(sheet, comment, number)
-            for number, comment in enumerate(sheet.get("comments", []), start=1)
-        ]
+        latest = versions[-1]
+        content = f"/api/content/{quote(self.name, safe='')}/{sheet['id']}"
+        comments = [self.comment_json(sheet, comment) for comment in sheet["comments"]]
         return {
             "id": sheet["id"],
             "source_path": sheet["source_path"],
@@ -362,22 +387,25 @@ class Desk:
             # Names the desk as well as the sheet: sheet ids are per desk, and
             # a versioned URL is cached forever, so the same path on two desks
             # must never share one.
-            "content_url": f"/api/content/{quote(self.name, safe='')}/{sheet['id']}/{latest}",
+            "content_url": f"{content}/{latest}?r={RENDERING}",
             # The same bytes, served as a file: the store's copy, exactly as
             # it was published, under the name it was published from.
-            "download_url": f"/api/content/{quote(self.name, safe='')}/{sheet['id']}/{latest}?download",
-            # One record per retained version, for `desk export`: what the
-            # store knows about each, and where its bytes are. `versions`
-            # keeps its shape, a list of numbers, for everything that reads it.
+            "download_url": f"{content}/{latest}?download",
+            # One record per retained version, for `desk export` and for
+            # looking back: what the store knows about each, and where its
+            # bytes are. `versions` keeps its shape, a list of numbers, for
+            # everything that reads it.
             "history": [
                 {
                     "n": v["n"],
                     "kind": Path(v["file"]).suffix.lstrip("."),
                     "natural_size": self.store.natural_size(sheet["id"], v["n"]),
+                    "pages": self.store.pages(sheet["id"], v["n"]),
                     "sha256": v.get("sha256"),
                     "bytes": v.get("bytes"),
                     "created_at": v.get("created_at"),
-                    "content_url": f"/api/content/{quote(self.name, safe='')}/{sheet['id']}/{v['n']}",
+                    "content_url": f"{content}/{v['n']}?r={RENDERING}",
+                    "download_url": f"{content}/{v['n']}?download",
                 }
                 for v in sheet["versions"]
             ],
@@ -386,22 +414,29 @@ class Desk:
             "trashed": sheet["trashed"],
             # The content's natural box, read from the stored bytes, so that
             # the page and the `desk` command never have to measure anything.
-            "natural_size": self.store.natural_size(sheet["id"]),
+            "natural_size": self.store.natural_size(sheet["id"], latest),
+            # The pages of a PDF, each its own picture; None for the rest.
+            "pages": self.store.pages(sheet["id"], latest),
+            # An animated SVG cannot be stood in for by a picture of itself.
+            "moves": self.store.moves(sheet["id"], latest),
             "comments": comments,
-            # What is still waiting on the latest version: open comments made
-            # on it, and open questions made on it or before.
-            "open_comments": sum(1 for c in comments if is_open_on(c, latest)),
+            # What is still waiting on the latest version.
+            "open_comments": sum(1 for c in comments if latest in c["open_on"]),
         }
 
-    def comment_json(self, sheet: dict, comment: dict, number: int) -> dict:
+    def comment_json(self, sheet: dict, comment: dict) -> dict:
         """One comment as the page and the `desk` command see it: the record,
-        its number (its place among every comment on the sheet, so the pin
-        and the report agree), and the natural box of the version it was
-        made on — None once that version has been evicted."""
+        the versions it counts on, and what the version it was made on says
+        about where it is — None once that is evicted."""
+        made_on, latest = comment["version"], sheet["versions"][-1]["n"]
+        moved = self.store.moved(sheet, comment)
         return {
             **comment,
-            "number": number,
-            "natural_size": self.store.natural_size(sheet["id"], comment["version"]),
+            "open_on": self.store.open_on(sheet, comment),
+            "natural_size": self.store.natural_size(sheet["id"], made_on),
+            "in_file": self.store.in_file(sheet["id"], made_on, comment["anchor"], made_on),
+            "in_file_now": self.store.in_file(sheet["id"], latest, moved.get(latest, comment["anchor"]), made_on),
+            "moved": moved,
         }
 
     def geometry_json(self) -> dict:
@@ -434,34 +469,41 @@ class Desk:
     def is_empty(self) -> bool:
         return not self.store.live_sheets()
 
-    def content(self, sheet_id: str, version: int | None):
+    def content(self, sheet_id: str, version: int | None, page: int = 1, part=None) -> tuple[bytes, str]:
+        """One version as the page shows it. A PDF is a picture of one of its
+        pages, the first unless asked, so that it lies on the desk as a paper
+        does, or of the `part` of one that is being looked at closely. Raises
+        render.PdfUnreadable for a file pdfium cannot open."""
         data, content_type = self.store.content(sheet_id, version)
-        sheet = self.store.get(sheet_id)
-        if sheet and sheet["kind"] == "pdf":
-            # Shown as an image so that it has a natural box to pin comments
-            # on; `download` still hands back the PDF itself. Raises
-            # render.PdfUnreadable for a file pdfium cannot open.
-            data, content_type = self._rendered_pdf(sheet_id, data), "image/png"
-        elif sheet and sheet["kind"] == "md":
-            data = render.markdown_to_page(data)
-        elif sheet and sheet["kind"] == "html":
+        kind = self.store.get(sheet_id)["kind"]
+        if kind == "pdf":
+            return render.pdf_page_png(data, page, part) if part else self._pdf_page(data, page), "image/png"
+        if kind == "md":
+            data = render.markdown_to_page(data) + FRAME_SCRIPT
+        elif kind == "html":
             try:
                 data.decode("utf-8")
+                data += FRAME_SCRIPT
             except UnicodeDecodeError as exc:
                 data = render.unreadable_page("This HTML file is not valid UTF-8", str(exc))
         return data, content_type
 
-    #: Rendered PDFs kept in memory, keyed by the bytes they came from. The
-    #: bytes of a version never change, so neither does its picture; the cap
-    #: bounds memory and nothing more, since a miss only costs a render.
-    _PDF_CACHE_SIZE = 32
+    def words(self, sheet_id: str, version: int | None) -> list[list[dict]]:
+        """The text on each page of a PDF, to be selected over its picture."""
+        data, _ = self.store.content(sheet_id, version)
+        return render.pdf_lines(data) if self.store.get(sheet_id)["kind"] == "pdf" else []
 
-    def _rendered_pdf(self, sheet_id: str, data: bytes) -> bytes:
-        key = (sheet_id, hashlib.sha256(data).hexdigest())
+    #: Rendered PDF pages kept in memory, keyed by the bytes they came from.
+    #: The bytes of a version never change, so neither do its pictures; the
+    #: cap bounds memory and nothing more, since a miss only costs a render.
+    _PDF_CACHE_SIZE = 64
+
+    def _pdf_page(self, data: bytes, page: int) -> bytes:
+        key = (hashlib.sha256(data).hexdigest(), page)
         with self._pdf_lock:
             png = self._pdf_cache.get(key)
         if png is None:
-            png = render.pdf_to_png(data)
+            png = render.pdf_page_png(data, page)
             with self._pdf_lock:
                 self._pdf_cache[key] = png
                 while len(self._pdf_cache) > self._PDF_CACHE_SIZE:
@@ -647,18 +689,13 @@ class Desks:
     def state_json(self) -> dict:
         with self._lock:
             desk = self.current
-            state = desk.state_json()
+        # Not under the lock: the first time, it has every version to read.
+        state = desk.state_json()
         state["desk"] = desk.name
         state["desks"] = self.names()
         state["data_dir"] = str(self.data_dir)
         state["boot"] = self.boot
         return state
-
-    def content(self, desk_name: str, sheet_id: str, version: int | None):
-        return self.get(desk_name).content(sheet_id, version)
-
-    def download(self, desk_name: str, sheet_id: str, version: int | None):
-        return self.get(desk_name).download(sheet_id, version)
 
     # -- lifetime ---------------------------------------------------------
 
@@ -945,7 +982,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, ops[op](body.get("name")))
 
     def _content(self, path: str, query: dict):
-        # /api/content/<desk>/<sheet id>[/<version>][?download]
+        # /api/content/<desk>/<sheet id>[/<version>][?download | ?words | ?page=<n>[&part=<pixels>]]
         parts = [part for part in path[len("/api/content/") :].split("/") if part]
         if len(parts) < 2:
             return self._error(404, "no content for that sheet")
@@ -956,22 +993,38 @@ class Handler(BaseHTTPRequestHandler):
                 version = int(parts[2])
             except ValueError:
                 return self._error(404, f"sheet {sheet_id!r} has no version {parts[2]!r}")
+        page = query.get("page", ["1"])[0]
+        if not page.isdecimal():
+            return self._error(404, f"sheet {sheet_id!r} has no page {page!r}")
+        part = None
+        if "part" in query:
+            part = query["part"][0].split(",")
+            if len(part) != 5 or not all(re.fullmatch(r"[0-9]{1,6}", n) for n in part):
+                return self._error(400, "a part is five whole numbers: across,left,top,width,height")
+            part = tuple(map(int, part))
         extra = {}
         try:
+            desk = self.desks.get(desk_name)
             if "download" in query:
-                data, content_type, name = self.desks.download(desk_name, sheet_id, version)
+                data, content_type, name = desk.download(sheet_id, version)
                 extra["Content-Disposition"] = _attachment(name)
+            elif "words" in query:
+                data, content_type = json.dumps(desk.words(sheet_id, version)).encode(), "application/json"
             else:
-                data, content_type = self.desks.content(desk_name, sheet_id, version)
+                data, content_type = desk.content(sheet_id, version, int(page), part)
         except (KeyError, OSError):
             return self._error(404, f"no content for sheet {sheet_id!r} on desk {desk_name!r}")
         except render.PdfUnreadable as exc:
             # The page's <img> fails to load and marks that one sheet broken.
             return self._error(415, f"sheet {sheet_id!r} could not be rendered: {exc}")
+        except ValueError as exc:
+            return self._error(400, str(exc))
         # A named version's content never changes, so it may be cached hard: a
         # new version arrives at a new URL. The unversioned URL follows the
-        # sheet, so caching it would freeze a sheet on an old picture forever.
-        extra["Cache-Control"] = "public, max-age=31536000, immutable" if version is not None else "no-store"
+        # sheet, so caching it would freeze a sheet on an old picture forever. A
+        # part is of one moment's view, and is not worth the room.
+        lasting = version is not None and part is None
+        extra["Cache-Control"] = "public, max-age=31536000, immutable" if lasting else "no-store"
         self._send(200, data, content_type, extra=extra)
 
     def _wait_for_feedback(self, query: dict):
@@ -1032,6 +1085,9 @@ class Handler(BaseHTTPRequestHandler):
 class DeskServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # The usual five are fewer than a page and a few agents open at once, and
+    # on a busy machine the sixth is turned away: a figure that does not load.
+    request_queue_size = 128
 
     def __init__(self, address, desks: Desks, desk_url: str):
         super().__init__(address, Handler)

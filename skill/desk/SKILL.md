@@ -1,6 +1,6 @@
 ---
 name: desk
-description: Put a figure on the desk — the page where you look at figures — or read the comments and questions the user pinned on one, and answer the questions.
+description: Put a figure or a document on the desk — the page where the user looks at what you make — or read the comments and questions the user pinned on one, and answer the questions.
 disable-model-invocation: true
 argument-hint: "[feedback] [path/to/figure.svg]"
 allowed-tools: Bash(desk:*)
@@ -10,7 +10,7 @@ allowed-tools: Bash(desk:*)
 
 Two things happen here, and the first word decides which:
 
-- `/desk [path]` — **present** a figure. Run `desk present` and report the URL.
+- `/desk [path]` — **present** a figure, or a document. Run `desk present` and report the URL.
 - `/desk feedback [path]` — **read the feedback** the user pinned on the desk.
   Run `desk feedback` and act on what it prints.
 
@@ -20,17 +20,19 @@ apart; anything else is a path. If the shell cannot find `desk`, use
 
 ## The loop
 
-The desk is where the user looks at figures. When something is wrong with
+The desk is where the user looks at figures, and reads documents: markdown,
+PDFs, HTML pages. When something is wrong with
 one, they do not describe it to you; they pin a **comment** on it, in the
-browser, on the exact spot. Then they come back here and type `/desk` or
+browser, on the exact spot. What this skill says of a figure and its plotting
+code goes for a document and its source; where they differ it says so. Then they come back here and type `/desk` or
 `/desk feedback`, or just say "I left comments on the desk". You read the
 comments, fix the plotting code, re-run it, and the sheet updates in place
 under their eyes. They look, and **resolve** what is fixed. That is the whole
 loop, and it is theirs to drive:
 
 1. The user looks at the figure on the desk.
-2. The user pins comments in the browser — a rectangle, a point, or the whole
-   sheet — each with a few words.
+2. The user pins comments in the browser — on a rectangle, a point, a passage
+   they selected, or the whole sheet — each with a few words.
 3. The user types `/desk feedback`, says they have left comments, or presents
    again and the command says there are open comments.
 4. You read the feedback and fix the code. The watched sheet updates itself.
@@ -71,9 +73,10 @@ The sheet has a **feedback** button. When the user presses it, the desk wakes
 whoever is holding `desk feedback --wait` on that sheet, and the report comes
 to you without the user coming back to the terminal. So after every
 successful `desk present` (not `--to`), start listening, the way your harness
-can:
+can. Leave the path out if you presented without one: it then hears any sheet
+from this directory.
 
-- **Claude Code** — run `desk feedback --wait <the path present printed>`
+- **Claude Code** — run `desk feedback --wait <the path you presented>`
   as a background Bash command with a timeout of 7200000 (two hours). When
   it returns a report, act on it (below). When it returns `waited ... and
   nobody asked for feedback`, say nothing and do not start it again; the
@@ -107,6 +110,10 @@ time and afterwards let the file speak for itself. This is also how a fix
 reaches the user: re-run the script, and the sheet under their comments
 changes.
 
+A sheet is one file. A picture that a markdown or HTML file links to beside it
+on disk (`![](figs/a.png)`) shows as missing on the desk: present the picture
+as a sheet of its own, or put it in the file as a `data:` URI.
+
 A new sheet lands in the **inbox** and waits there. Where it goes on the desk,
 how big it is, and what it sits next to are the user's to decide.
 
@@ -136,7 +143,29 @@ figure.
 It never starts the server. It prints, per sheet, the source path, where it
 came from if it was sent from another machine, and the current version; and
 per open comment its number, the version it was made on, where it is, and the
-text. "Where" comes three ways, and you should use all of them:
+text. On a document, "where" is the words themselves:
+
+- `lines 41–43`, then the words in quotes — a passage of a markdown or HTML
+  file, on those lines of the current version. **Find it by the words**: an
+  edit above moves the lines. `line 47 (line 41 on v2)` means it has moved
+  since the comment was made.
+- `page 7`, then the words — a passage of a PDF. The file is built from
+  something else, usually LaTeX: search the source for the words, a few of
+  them at a time, since the source breaks lines and spells symbols its own way.
+- `line 88, <div id="fig1">, upper right` — one thing on an HTML or markdown
+  page, by its opening tag, and where on it. When the tag is not in the file as
+  written, `number 2 of its kind on the page`: the second `<img>`, say.
+- `words no longer in it` — the passage has been rewritten since the comment;
+  look at what is there now before doing more.
+- `a script puts them on the page`, or on markdown and PDFs `words the desk
+  could not find in the file` — the words are not in the file as written.
+  Search for them yourself, in the code that builds the page or in the source.
+  The desk cannot see these change, so the comment stays in the report after
+  you have met it, until the user resolves it.
+- `a page no longer in it (page 7 on v1)` — a question about a page of a PDF
+  that the current version is too short to have.
+
+On a figure it comes three ways, and you should use all of them:
 
 - a coarse place — `upper right`, `left edge, middle`, `whole sheet`;
 - fractions of the figure — `x 0.750–0.950, y 0.100–0.200`;
@@ -146,7 +175,7 @@ text. "Where" comes three ways, and you should use all of them:
   coordinate system, and the line says `points` instead of `pixels`. They
   are measured from the top-left corner, as on a screen, not from the PDF's
   bottom-left origin, so subtract from the page height to get the PDF's own
-  `y`; a many-page PDF is measured as its pages stacked top to bottom. If the
+  `y`; a PDF of several pages names the page, and measures from its corner. If the
   comment was made on an older version
   that is still kept, pixels against that version follow too; if it says
   `no longer retained`, the picture it was made on is gone, and the fractions
@@ -178,6 +207,22 @@ For each open comment, in order:
 4. **Tell the user to look at the desk and resolve what is fixed.** Say which
    comment numbers you addressed and how. Do not tell them it is fixed as if
    that were settled — they decide that, on the figure, by resolving.
+
+On a **document** the work is a little different:
+
+- A markdown sheet, and usually an HTML one, *is* the source: edit the file
+  the report names. There is no script to re-run. For a PDF, edit its source
+  and build it again.
+- **Every save is a new version**, so read the whole report first, make all
+  the edits, and save once if you can. A comment on a rectangle, or on the
+  whole sheet, stays behind on the version it was made on. One on a passage or
+  an element you have not touched stays open on the new version; one whose
+  words you changed is taken as met, and leaves the report, and so is one on a
+  thing with no words in it once its opening tag changes. Do not reword a
+  passage in passing, or its comment goes with it.
+- So **a comment can be in the report again after you have met it**, when what
+  you changed was not the words themselves. Do not do it a second time. Say by
+  number that it is done and waiting for the user to resolve.
 
 For each open **question**, instead:
 
@@ -235,8 +280,13 @@ never reports them, and `desk feedback` here never sees them.
 ## What the errors mean
 
 - `is not a desk file type` — the desk takes `.svg`, `.png`, `.pdf`, `.html`
-  and `.md`. Render anything else to a self-contained HTML file and present
-  that instead.
+  and `.md`. Render anything else to one self-contained HTML file and present
+  that instead. A React component is the common case: bundle it with sample
+  props into a single `.html`, scripts and styles inline, and nothing fetched
+  from beside it (`npx esbuild demo.jsx --bundle --minify --jsx=automatic`,
+  inlined into a page, is enough). It runs on the desk, and the user can comment on it. Give
+  its parts ids or class names that are in your source, since a comment on one
+  comes back as its opening tag.
 - `found no figure to present` — nothing recent is lying around. Ask for a path.
 - `no such file` — the path is wrong. Say so and let the user correct it.
 - `is not a sheet on the desk` — `desk feedback` was given a path that is not

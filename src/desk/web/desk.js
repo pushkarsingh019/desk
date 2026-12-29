@@ -41,8 +41,8 @@ const DOUBLE_CLICK_MS = 450;
 const RECONNECT_MIN_MS = 500;
 const RECONNECT_MAX_MS = 5000;
 
-// A PDF is rendered to a PNG on the server, so here it is an image like any
-// other, with a natural box a comment can be pinned on.
+// A PDF's pages are rendered to PNGs on the server, so here it is images like
+// any other, with a natural box a comment can be pinned on.
 const IMAGE_KINDS = new Set(['svg', 'png', 'pdf']);
 const FRAME_KINDS = new Set(['html', 'md']);
 
@@ -96,9 +96,19 @@ function indexSheets() {
 
 // --- api ------------------------------------------------------------------
 
+/** The server says what is wrong in words meant to be read. */
+async function refusal(resp) {
+  const text = await resp.text();
+  try {
+    return new Error(JSON.parse(text).error);
+  } catch (err) {
+    return new Error(text);
+  }
+}
+
 async function apiGet(path) {
   const resp = await fetch(path, { cache: 'no-store' });
-  if (!resp.ok) throw new Error(await resp.text());
+  if (!resp.ok) throw await refusal(resp);
   return resp.json();
 }
 
@@ -108,7 +118,7 @@ async function apiPost(path, body) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  if (!resp.ok) throw new Error(await resp.text());
+  if (!resp.ok) throw await refusal(resp);
   return resp.json();
 }
 
@@ -142,6 +152,10 @@ async function refresh() {
   // A different desk than the one on screen: take its own viewport, not the
   // pan the user made on the last one.
   if (state.desk && fresh.desk !== state.desk) viewTouched = false;
+  // Versions that came while nobody could say so come up as they would have.
+  const up = sheetsById.get(fullscreenId);
+  const newer = up && fresh.sheets.find((s) => s.id === up.id && s.version !== up.version);
+  if (newer) swapInPlace(newer);
   state = fresh;
   indexSheets();
   renderDesks();
@@ -335,19 +349,10 @@ function clearEdges() {
 let viewTouched = false;
 let viewSaveTimer = null;
 
-/* How long the view must be still before the desk is redrawn at its new
-   scale. Moving, the surface is one picture the GPU slides and stretches,
-   which is what keeps a pinch smooth; still, it is drawn properly, which is
-   what keeps a figure sharp at 800%. See `#surface.moving` in desk.css. */
-const SETTLE_MS = 150;
-let settleTimer = null;
+const deskLayer = deskZoom.layer($('slide'), surface, (...how) => deskZoom.tendFigures(surface, ...how));
 
 function applyView() {
-  surface.classList.add('moving');
-  clearTimeout(settleTimer);
-  settleTimer = setTimeout(() => surface.classList.remove('moving'), SETTLE_MS);
-  surface.style.transform =
-    'translate(' + view.x + 'px, ' + view.y + 'px) scale(' + view.scale + ')';
+  deskLayer.show(view);
   zoomReadout.textContent = Math.round(view.scale * 100) + '%';
   // Leaning in past 2x, the wood is only being magnified into mush, and the
   // figure is what you came for. Cross-fading it out caps the cost of the
@@ -424,6 +429,7 @@ function contentNode(sheet) {
     img.draggable = false;
     img.alt = sheet.name;
     img.addEventListener('error', () => markBroken(img.parentElement, sheet));
+    img.addEventListener('load', () => deskLayer.wake());
     return img;
   }
   const frame = document.createElement('iframe');
@@ -432,6 +438,8 @@ function contentNode(sheet) {
   // cannot reach the desk's DOM, storage, or API. This is the escape hatch's
   // fence.
   frame.setAttribute('sandbox', 'allow-scripts allow-popups allow-forms');
+  // A page nobody has panned to yet need not run.
+  frame.loading = 'lazy';
   return frame;
 }
 
@@ -452,6 +460,13 @@ function fillBody(body, sheet) {
   if (!node || wrongType || body.dataset.kind !== sheet.kind) {
     body.textContent = '';
     node = contentNode(sheet);
+    // It takes over from its picture between one frame and the next.
+    if (!wantsFrame) {
+      node.decoding = 'sync';
+      // It may be of another shape than the version it was laid out for.
+      node.addEventListener('load', () => deskZoom.release(node));
+    }
+    body.classList.toggle('pictured', !wantsFrame);
     body.appendChild(node);
     const shield = document.createElement('div');
     shield.className = 'sheet-shield';
@@ -462,9 +477,13 @@ function fillBody(body, sheet) {
   if (body.dataset.url !== sheet.content_url) {
     const broken = body.querySelector('.sheet-broken');
     if (broken) broken.remove();
+    if (sheet.pages) node.dataset.tall = sheet.pages[0].h / sheet.pages[0].w;
     node.src = sheet.content_url;
     body.dataset.url = sheet.content_url;
   }
+  // A picture would stop a figure that moves, and get the shape wrong of one
+  // that does not say what shape it is.
+  body.toggleAttribute('data-live', sheet.moves || !sheet.natural_size);
 }
 
 function buildSheet(sheet) {
@@ -525,13 +544,20 @@ function whereFrom(sheet) {
   return sheet.origin ? sheet.origin + ':' + sheet.source_path : sheet.source_path;
 }
 
+/** The margin says which version is up, and that a PDF has more than the
+ *  first page, which is all of it that lies on the desk. */
+function setVersion(el, sheet) {
+  const pages = sheet.pages ? sheet.pages.length : 1;
+  el.querySelector('.sheet-version').textContent = 'v' + sheet.version + (pages > 1 ? ' · ' + pages + ' pp' : '');
+}
+
 function updateSheetEl(el, sheet, placement, { z, x, y }) {
   el.querySelector('.sheet-name').textContent = sheet.name;
   el.querySelector('.sheet-name').title = whereFrom(sheet);
   const origin = el.querySelector('.sheet-origin');
   origin.textContent = sheet.origin ? 'from ' + sheet.origin : '';
   origin.hidden = !sheet.origin;
-  el.querySelector('.sheet-version').textContent = 'v' + sheet.version;
+  setVersion(el, sheet);
   setCommentBadge(el, sheet);
   fillBody(el.querySelector('.sheet-body'), sheet);
   el.style.zIndex = z;
@@ -548,7 +574,6 @@ function updateSheetEl(el, sheet, placement, { z, x, y }) {
 function render() {
   const wanted = new Set();
   const layout = state.layout;
-  if (activeId !== null && !sheetsById.has(activeId)) activeId = null;
 
   for (const [id, placement] of Object.entries(layout.sheets)) {
     if (placement.inbox || placement.pile) continue;
@@ -656,9 +681,12 @@ function render() {
       nodes.delete(key);
     }
   }
+  // Gone, or in a closed pile, where Delete must not reach it unseen.
+  if (activeId !== null && !nodes.has('sheet:' + activeId)) activeId = null;
 
   renderInbox();
   renderTrash();
+  deskLayer.wake();
 }
 
 function renderInbox() {
@@ -668,38 +696,44 @@ function renderInbox() {
     .filter((id) => sheetsById.has(id));
   inboxCount.textContent = ids.length;
   inboxEmpty.hidden = ids.length > 0;
-  inboxItems.textContent = '';
+  // An item already here is kept: a preview that is a page of its own would
+  // otherwise load again every time anything on the desk moved.
+  const here = new Map([...inboxItems.children].map((item) => [item.dataset.inboxId, item]));
   for (const id of ids) {
     const sheet = sheetsById.get(id);
-    const item = document.createElement('div');
-    item.className = 'inbox-item';
-    item.dataset.inboxId = id;
-    let preview;
-    if (IMAGE_KINDS.has(sheet.kind)) {
-      preview = document.createElement('img');
-      preview.className = 'preview';
-      preview.src = sheet.content_url;
-      preview.alt = sheet.name;
-      preview.draggable = false;
-      preview.dataset.sheetContent = id;
-    } else {
-      preview = document.createElement('div');
-      preview.className = 'preview preview-generic';
-      preview.textContent = '.' + sheet.kind;
+    let item = here.get(id);
+    here.delete(id);
+    if (!item) {
+      item = buildInboxItem(sheet);
+      inboxItems.appendChild(item);
     }
-    const label = document.createElement('span');
-    label.className = 'label';
-    label.textContent = sheet.name;
-    label.title = whereFrom(sheet);
-    item.append(preview, label);
-    if (sheet.origin) {
-      const from = document.createElement('span');
-      from.className = 'from';
-      from.textContent = 'from ' + sheet.origin;
-      item.appendChild(from);
-    }
-    inboxItems.appendChild(item);
+    const preview = item.querySelector('.preview');
+    // An HTML sheet may run a whole application, which can wait until it is
+    // on the desk.
+    if (sheet.kind !== 'html') fillBody(preview, sheet);
+    else Object.assign(preview, { className: 'preview preview-generic', textContent: '.html' });
   }
+  for (const item of here.values()) item.remove();
+}
+
+function buildInboxItem(sheet) {
+  const item = document.createElement('div');
+  item.className = 'inbox-item';
+  item.dataset.inboxId = sheet.id;
+  const preview = document.createElement('div');
+  preview.className = 'preview';
+  const label = document.createElement('span');
+  label.className = 'label';
+  label.textContent = sheet.name;
+  label.title = whereFrom(sheet);
+  item.append(preview, label);
+  if (sheet.origin) {
+    const from = document.createElement('span');
+    from.className = 'from';
+    from.textContent = 'from ' + sheet.origin;
+    item.appendChild(from);
+  }
+  return item;
 }
 
 function renderTrash() {
@@ -726,26 +760,28 @@ function renderTrash() {
 /** A sheet gained a version. Swap its pixels and paint a ring. Nothing else. */
 function swapInPlace(sheet) {
   const previous = sheetsById.get(sheet.id);
-  if (fullscreenId === sheet.id && fullscreenVersion === null && commentInProgress() && previous) fullscreenVersion = previous.version;
+  if (fullscreenId === sheet.id && fullscreenVersion === null && commentInProgress() && previous) {
+    fullscreenVersion = previous.version;
+    heldBack = true;
+  }
   if (previous) Object.assign(previous, sheet);
   else {
     state.sheets.push(sheet);
     indexSheets();
   }
-  const bodies = document.querySelectorAll('[data-sheet-content="' + sheet.id + '"]');
+  const bodies = surface.querySelectorAll('[data-sheet-content="' + sheet.id + '"]');
   for (const body of bodies) {
-    if (body.tagName === 'IMG') {
-      body.src = sheet.content_url;
-      continue;
-    }
     fillBody(body, sheet);
-    const frame = body.closest('.sheet, .pile');
-    if (frame) ring(frame);
-    const label = frame && frame.querySelector('.sheet-version');
-    if (label) label.textContent = 'v' + sheet.version;
+    const el = body.closest('.sheet, .pile');
+    ring(el);
+    setVersion(el, sheet);
+    setCommentBadge(el, sheet);
   }
-  const waiting = inboxItems.querySelector('[data-sheet-content="' + sheet.id + '"]');
-  if (waiting) ring(waiting.closest('.inbox-item'));
+  const waiting = inboxItems.querySelector('[data-inbox-id="' + sheet.id + '"]');
+  if (waiting) {
+    renderInbox();
+    ring(waiting);
+  }
   // A collapsed pile shows only its top sheet, so a member updating underneath
   // would otherwise be silent. The ring is what says something in there changed.
   const pileId = pileOf(sheet.id);
@@ -878,6 +914,7 @@ function beginResize(e, sheetEl) {
   const key = sheetEl.dataset.key;
   held.add(key);
   document.body.classList.add('dragging');
+  const figure = sheetEl.querySelector('.sheet-body img');
   const sizeAt = (ev) => {
     const floor = state.geometry.min_size;
     // Growing a sheet stops at the edge of the desk, the same way sliding one
@@ -896,6 +933,7 @@ function beginResize(e, sheetEl) {
       const { w, h } = sizeAt(ev);
       sheetEl.style.width = w + 'px';
       sheetEl.style.height = h + 'px';
+      if (figure) deskZoom.release(figure);
     },
     up(ev) {
       held.delete(key);
@@ -967,10 +1005,11 @@ function beginMove(e, el, type) {
           cancelActivation();
           return openFullscreen(id);
         }
-        // A single click on an embedded page hands it the pointer; a click on
-        // an image sheet has nothing to hand it to, so it only deactivates.
-        if (isFramed(id) && !e.target.closest('.sheet-chrome')) activateSoon(id);
-        else deactivate();
+        // A single click picks the sheet, which is the one Delete throws
+        // away, and hands an embedded page the pointer. A click on such a
+        // page's margin only takes the pointer back.
+        deactivate();
+        if (!isFramed(id) || !e.target.closest('.sheet-chrome')) activateSoon(id);
         return;
       }
       if (throwingAway) {
@@ -1184,13 +1223,28 @@ $('btn-trash-close').addEventListener('click', () => {
 const fullscreenEl = $('fullscreen');
 const fullscreenStage = $('fullscreen-stage');
 const fullscreenHolder = $('fullscreen-holder');
+const wordsLayer = $('fullscreen-words');
 const pinsLayer = $('fullscreen-pins');
 let fullscreenId = null;
 // null follows the latest revision; a number holds a historical revision.
 let fullscreenVersion = null;
+/** Whether it does so only until the comment being written is done with. */
+let heldBack = false;
 let startingVersion = false;
 let fullscreenView = { x: 0, y: 0, scale: 1 };
 let naturalSize = { w: 1200, h: 900 };
+
+/* How the sheet under the lamp is looked at. A `figure` is fitted whole to
+   the window, and the wheel zooms it. What is longer than a window is read
+   from the top instead, and the wheel scrolls it: `pages` are a PDF's, one
+   under another, and a `frame` is a document that scrolls itself. */
+let viewing = 'figure';
+/** The bar's height above something being read, and the margin around it. */
+const READING_TOP = 64;
+const READING_PAD = 24;
+/** How wide a PDF's page starts out, and the widest a markdown page is. */
+const PAGE_W = 1000;
+const COLUMN_W = 860;
 
 viewportEl.addEventListener('dblclick', (e) => {
   const el = e.target.closest('.sheet, .pile');
@@ -1209,8 +1263,17 @@ function openFullscreen(id) {
   fullscreenVersion = null;
   $('fullscreen-name').textContent = whereFrom(sheet);
   fullscreenEl.hidden = false;
+  fullscreenView = { x: 0, y: READING_TOP, scale: 1 };
+  fullscreenStage.scrollTo(0, 0);
   fillFullscreen(sheet, { keepView: false });
   renderPins(sheet);
+  focusSheet();
+}
+
+/** Give the sheet the keys, since most of them are for scrolling it. A page in
+ *  a frame gets them once it can pass on the desk's own. */
+function focusSheet() {
+  (fullscreenHolder.querySelector('iframe[data-ready]') || fullscreenStage).focus({ preventScroll: true });
 }
 
 // Whether the next load of the fullscreen content should fit the view. Set
@@ -1219,35 +1282,78 @@ function openFullscreen(id) {
 let fitOnLoad = false;
 
 function fillFullscreen(sheet, { keepView }) {
-  const existing = fullscreenHolder.querySelector('img, iframe');
   const wantsFrame = FRAME_KINDS.has(sheet.kind);
-  fitOnLoad = !keepView;
-  if (!existing || (existing.tagName === 'IFRAME') !== wantsFrame) {
-    // Only the content is replaced: the pins layer stays, so a sheet whose
-    // kind changed under its comments keeps them on screen.
-    if (existing) existing.remove();
-    const node = contentNode(sheet);
-    node.addEventListener('load', () => {
-      if (node.tagName === 'IMG' && node.naturalWidth) {
-        naturalSize = { w: node.naturalWidth, h: node.naturalHeight };
-      }
-      if (fitOnLoad) fitFullscreen();
-      else sizeHolder();
-    });
-    node.src = sheet.content_url;
-    fullscreenHolder.insertBefore(node, pinsLayer);
-  } else {
-    existing.src = sheet.content_url;
-    ring(fullscreenHolder);
+  const pages = sheet.pages || [null];
+  const was = viewing;
+  viewing = wantsFrame ? 'frame' : pages.length > 1 ? 'pages' : 'figure';
+  if (viewing !== was) {
+    // Where the user was in the one is nowhere in the other.
+    fullscreenStage.scrollTo(0, 0);
+    keepView = false;
   }
+  fullscreenEl.dataset.viewing = viewing;
+  fullscreenHolder.dataset.kind = sheet.kind;
+  fitOnLoad = !keepView;
+  if (sheet.pages) naturalSize = sheet.natural_size;
   // A version that could not be rendered left a note; the next one starts clean.
   const broken = fullscreenHolder.querySelector('.sheet-broken');
   if (broken) broken.remove();
-  if (!keepView) {
-    naturalSize = wantsFrame ? { w: 1100, h: 800 } : naturalSize;
-    fitFullscreen();
+
+  // Only the content is replaced: the pins layer stays, so a sheet whose kind
+  // changed under its comments keeps them on screen.
+  let old = [...fullscreenHolder.querySelectorAll('img:not(.part), iframe')];
+  if (old.length && (old[0].tagName === 'IFRAME') !== wantsFrame) {
+    for (const node of old) node.remove();
+    old = [];
   }
+  pages.forEach((page, i) => {
+    const node = old[i] || contentNode(sheet);
+    if (!old[i]) {
+      node.loading = 'lazy';
+      node.addEventListener('load', () => {
+        sizeToContent(node);
+        fullscreenLayer.wake();
+      });
+      fullscreenHolder.insertBefore(node, wordsLayer);
+    }
+    if (page) {
+      // On whole pixels, for the sake of what may be laid over it.
+      const top = Math.round(page.y);
+      node.style.cssText = 'top:' + top + 'px;width:' + Math.round(page.w) + 'px;height:' + (Math.round(page.y + page.h) - top) + 'px';
+      node.dataset.tall = page.h / page.w;
+    } else node.style.cssText = '';
+    const src = sheet.content_url + (i ? '&page=' + (i + 1) : '');
+    if (node.getAttribute('src') === src) return;
+    node.src = src;
+    delete node.dataset.ready;
+    if (old[i]) ring(fullscreenHolder);
+  });
+  for (const node of old.slice(pages.length)) {
+    deskZoom.release(node);
+    node.remove();
+  }
+  layWords(sheet);
+  if (keepView) sizeHolder();
+  else fitFullscreen();
 }
+
+/** A PDF's size is the server's to say; any other image has one once it is
+ *  here. A page in a frame takes the size it is given. */
+function sizeToContent(node) {
+  const sheet = fullscreenSheet();
+  if (!sheet || sheet.pages || node.tagName === 'IFRAME') return;
+  if (node.naturalWidth) naturalSize = { w: node.naturalWidth, h: node.naturalHeight };
+  if (fitOnLoad) fitFullscreen();
+  else sizeHolder();
+}
+
+const fullscreenLayer = deskZoom.layer($('fullscreen-slide'), fullscreenHolder, (scale, still) => {
+  if (!still || fullscreenHolder.dataset.kind !== 'pdf') return false;
+  for (const page of fullscreenHolder.querySelectorAll('img:not(.part)')) {
+    if (page.complete && page.naturalWidth) deskZoom.tendPage(page, scale);
+  }
+  return false;
+});
 
 /** The holder is the figure's natural box; the pins are fractions of it. A
  *  new version with a different natural size resizes the box in place and
@@ -1256,35 +1362,65 @@ function fillFullscreen(sheet, { keepView }) {
 function sizeHolder() {
   fullscreenHolder.style.width = naturalSize.w + 'px';
   fullscreenHolder.style.height = naturalSize.h + 'px';
-  if (openCommentId !== null) {
-    const label = pinLabel(openCommentId);
-    if (label) showPopover(openCommentId, label);
-  }
+  placePins();
+  followPopover();
+}
+
+/** Keep the pins over the holder, where it is and as big as it is seen. */
+function placePins() {
+  const { x, y, scale } = fullscreenView;
+  pinsLayer.style.transform = 'translate(' + x + 'px, ' + y + 'px)';
+  pinsLayer.style.width = naturalSize.w * scale + 'px';
+  pinsLayer.style.height = naturalSize.h * scale + 'px';
 }
 
 function fitFullscreen() {
+  if (viewing !== 'figure') {
+    // The width of a page, at the place it was already open.
+    const room = fullscreenStage.clientWidth - READING_PAD * 2;
+    const scale = viewing === 'frame' ? 1 : Math.min(PAGE_W, room) / naturalSize.w;
+    applyFullscreenView();
+    return zoomFullscreenAt(fullscreenStage.clientWidth / 2, READING_TOP, scale / fullscreenView.scale);
+  }
   const pad = 48;
   const availW = window.innerWidth - pad * 2;
   const availH = window.innerHeight - pad * 2;
   const scale = Math.min(availW / naturalSize.w, availH / naturalSize.h);
-  fullscreenHolder.style.width = naturalSize.w + 'px';
-  fullscreenHolder.style.height = naturalSize.h + 'px';
   fullscreenView = {
     scale,
     x: (window.innerWidth - naturalSize.w * scale) / 2,
     y: (window.innerHeight - naturalSize.h * scale) / 2,
   };
   closePopover();
+  sizeHolder();
   applyFullscreenView();
 }
 
 function applyFullscreenView() {
-  fullscreenHolder.style.transform =
-    'translate(' + fullscreenView.x + 'px, ' + fullscreenView.y + 'px) scale(' + fullscreenView.scale + ')';
-  // The pins ride inside the scaled holder and undo the scale on themselves,
-  // so a pin is the same small circle at 2% and at 3200%.
-  fullscreenHolder.style.setProperty('--pin-scale', 1 / fullscreenView.scale);
+  const { scale } = fullscreenView;
+  if (viewing !== 'figure') {
+    const room = fullscreenStage.clientWidth - READING_PAD * 2;
+    if (viewing === 'frame') {
+      const widest = fullscreenHolder.dataset.kind === 'md' ? COLUMN_W : Infinity;
+      naturalSize = {
+        w: Math.min(room / scale, widest),
+        h: (fullscreenStage.clientHeight - READING_TOP - READING_PAD) / scale,
+      };
+    }
+    fullscreenView.x = READING_PAD + Math.max(0, (room - naturalSize.w * scale) / 2);
+    fullscreenView.y = READING_TOP;
+    sizeHolder();
+  }
+  fullscreenLayer.show(fullscreenView);
+  placePins();
+  followView();
+}
+
+/** What is beside a spot on the sheet but does not scale with it. */
+function followView() {
   positionEditor();
+  placePicked();
+  followPopover();
 }
 
 function closeFullscreen() {
@@ -1294,6 +1430,7 @@ function closeFullscreen() {
   fullscreenEl.hidden = true;
   fullscreenId = null;
   for (const node of fullscreenHolder.querySelectorAll('img, iframe, .sheet-broken')) node.remove();
+  layWords(null);
   pinsLayer.textContent = '';
   pinsInBar.textContent = '';
 }
@@ -1302,15 +1439,22 @@ $('fullscreen-close').addEventListener('click', closeFullscreen);
 $('fullscreen-reset').addEventListener('click', fitFullscreen);
 
 fullscreenStage.addEventListener('pointerdown', (e) => {
-  if (e.target.closest('#fullscreen-bar, .pin-label')) return;
+  if (e.target.closest('.pin-label')) return;
   closePopover();
-  if (commentMode && e.button === 0 && fullscreenHolder.contains(e.target)) return beginCommentDrag(e);
-  const start = { x: e.clientX, y: e.clientY, vx: fullscreenView.x, vy: fullscreenView.y };
+  if (commentMode && e.button === 0 && e.target !== fullscreenStage && viewing !== 'frame') return beginCommentDrag(e);
+  pick(null);
+  if (viewing === 'frame' || wordsLayer.contains(e.target)) return;
+  if (e.target === fullscreenStage && e.clientX > fullscreenStage.offsetWidth - 16) return; // its scrollbar
+  const start = { x: e.clientX, y: e.clientY, vx: fullscreenView.x, vy: fullscreenView.y,
+    left: fullscreenStage.scrollLeft, top: fullscreenStage.scrollTop };
   fullscreenStage.classList.add('panning');
   captureDrag(e, {
     move(ev) {
-      fullscreenView.x = start.vx + (ev.clientX - start.x);
-      fullscreenView.y = start.vy + (ev.clientY - start.y);
+      const dx = ev.clientX - start.x;
+      const dy = ev.clientY - start.y;
+      if (viewing === 'pages') return fullscreenStage.scrollTo(start.left - dx, start.top - dy);
+      fullscreenView.x = start.vx + dx;
+      fullscreenView.y = start.vy + dy;
       applyFullscreenView();
     },
     up() {
@@ -1321,41 +1465,180 @@ fullscreenStage.addEventListener('pointerdown', (e) => {
 
 function zoomFullscreenAt(clientX, clientY, factor) {
   closePopover();
-  const next = Math.min(MAX_SCALE * 4, Math.max(0.02, fullscreenView.scale * factor));
+  const [least, most] = viewing === 'figure' ? [0.02, MAX_SCALE * 4] : [0.25, MAX_SCALE];
+  const next = Math.min(most, Math.max(least, fullscreenView.scale * factor));
   const k = next / fullscreenView.scale;
-  fullscreenView = {
-    scale: next,
-    x: clientX - (clientX - fullscreenView.x) * k,
-    y: clientY - (clientY - fullscreenView.y) * k,
-  };
+  const from = { x: clientX - fullscreenView.x, y: clientY - fullscreenView.y };
+  if (viewing === 'figure') {
+    fullscreenView = { scale: next, x: clientX - from.x * k, y: clientY - from.y * k };
+    return applyFullscreenView();
+  }
+  // What is under the pointer stays there by scrolling to it instead.
+  const { scrollLeft, scrollTop } = fullscreenStage;
+  if (viewing === 'frame') tellFrame('scroll', { by: (from.y - from.y / k) / fullscreenView.scale });
+  fullscreenView.scale = next;
   applyFullscreenView();
+  fullscreenStage.scrollTo(
+    (scrollLeft + from.x) * k + fullscreenView.x - clientX,
+    (scrollTop + from.y) * k + fullscreenView.y - clientY,
+  );
 }
 
-// A plain wheel zooms the enlarged sheet; a pinch is handled with the desk's.
+// A plain wheel zooms a figure, and scrolls anything longer, which is what the
+// browser does with one that is left alone. A pinch is handled with the desk's.
 fullscreenStage.addEventListener(
   'wheel',
   (e) => {
-    if (e.ctrlKey || e.metaKey) return;
+    if (e.ctrlKey || e.metaKey || viewing !== 'figure') return;
     e.preventDefault();
     zoomFullscreenAt(e.clientX, e.clientY, wheelZoom(wheelPixels(e).y, 0.0015));
   },
   { passive: false }
 );
+fullscreenStage.addEventListener('scroll', () => {
+  followView();
+  fullscreenLayer.wake();
+});
 
-// --- comments: pins on the figure -----------------------------------------
+// --- the words of a PDF ----------------------------------------------------
 
-/* The user pins a comment on a figure, in fullscreen: a rectangle, a point,
-   or the whole sheet. A comment is a record on the sheet — not layout — so
-   nothing here can move anything. The pins are the one accepted exception to
-   "nothing paints over a figure", and they are kept small for it.
+/* A page of a PDF is a picture. Its words lie over it, unseen, a line at a
+   time where the server found them, so that they can be selected, copied and
+   commented on like any others. */
 
-   The anchor is stored as fractions of the content's natural box. Nothing the
+/** Each line laid over the pages: its box in points, and its text node. */
+let lines = [];
+/** Those lines as one text, to find passages in; null until they are here. */
+let words = null;
+
+async function layWords(sheet) {
+  const url = sheet && sheet.pages ? sheet.content_url + '&words' : '';
+  if (wordsLayer.dataset.url === url) return;
+  wordsLayer.dataset.url = url;
+  wordsLayer.textContent = '';
+  pick(null);
+  lines = [];
+  words = null;
+  if (!url) return;
+  let found;
+  try {
+    found = await apiGet(url);
+  } catch (err) {
+    return console.error('words', err);
+  }
+  if (wordsLayer.dataset.url !== url) return; // another version has come up
+  const ruler = document.createElement('canvas').getContext('2d');
+  ruler.font = '100px sans-serif';
+  found.forEach((page, i) => {
+    const { y, w, h } = sheet.pages[i];
+    for (const line of page) {
+      const box = { x: line.x * w, y: y + line.y * h, w: line.w * w, h: line.h * h };
+      const span = document.createElement('span');
+      span.textContent = line.text + '\n'; // so that what is copied, or quoted, has its lines
+      span.style.left = box.x + 'px';
+      span.style.top = box.y + 'px';
+      span.style.fontSize = box.h + 'px';
+      const drawn = (ruler.measureText(line.text).width * box.h) / 100;
+      span.style.transform = 'scaleX(' + box.w / (drawn || 1) + ')';
+      wordsLayer.appendChild(span);
+      lines.push({ ...box, node: span.firstChild });
+    }
+  });
+  words = deskPassage.flatten(wordsLayer);
+  renderPins(sheet);
+}
+
+/** The place in the text nearest a point on screen. Left to the browser, a
+ *  selection dragged between two lines leaps to the end of the document. */
+function caretAt(clientX, clientY) {
+  const r = fullscreenHolder.getBoundingClientRect();
+  const x = (clientX - r.left) / fullscreenView.scale;
+  const y = (clientY - r.top) / fullscreenView.scale;
+  const away = (l) => Math.hypot(Math.max(l.x - x, 0, x - l.x - l.w), Math.max(l.y - y, 0, y - l.y - l.h));
+  const { node } = lines.reduce((best, line) => (away(line) < away(best) ? line : best));
+  const letter = document.createRange();
+  let offset = 0;
+  for (let high = node.length; offset < high; ) {
+    const middle = (offset + high + 1) >> 1;
+    letter.setStart(node, middle - 1);
+    letter.setEnd(node, middle);
+    const at = letter.getBoundingClientRect();
+    if ((at.left + at.right) / 2 <= clientX) offset = middle;
+    else high = middle - 1;
+  }
+  return { node, offset };
+}
+
+wordsLayer.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault(); // the browser's own selection
+  const selection = window.getSelection();
+  const { node, offset } = caretAt(e.clientX, e.clientY);
+  let start = offset;
+  let end = offset;
+  if (e.detail > 1) {
+    // Twice takes the word, three times the line.
+    const more = (i) => i >= 0 && i < node.length && (e.detail > 2 || /\S/.test(node.data[i]));
+    while (more(start - 1)) start--;
+    while (more(end)) end++;
+  }
+  selection.setBaseAndExtent(node, start, node, end);
+  captureDrag(e, {
+    move(ev) {
+      if (e.detail > 1) return;
+      const to = caretAt(ev.clientX, ev.clientY);
+      selection.extend(to.node, to.offset);
+    },
+    up() {
+      if (selection.isCollapsed || !words) return;
+      const range = selection.getRangeAt(0);
+      const anchor = deskPassage.read(words, range, selection.toString());
+      if (anchor) pick({ anchor, spot: () => range.getBoundingClientRect() });
+    },
+  });
+});
+
+/** Where a passage is on a PDF, a rectangle for each line of it, in fractions
+ *  of the holder. None when the words are not in this version. */
+function linesOf(passage) {
+  const range = words && deskPassage.find(words, passage);
+  if (!range) return [];
+  const whole = fullscreenHolder.getBoundingClientRect();
+  return lines.filter((line) => range.intersectsNode(line.node)).map(({ node }) => {
+    const part = document.createRange();
+    part.selectNodeContents(node);
+    if (node === range.startContainer) part.setStart(node, range.startOffset);
+    if (node === range.endContainer) part.setEnd(node, range.endOffset);
+    const r = part.getBoundingClientRect();
+    return {
+      x: (r.left - whole.left) / whole.width,
+      y: (r.top - whole.top) / whole.height,
+      w: r.width / whole.width,
+      h: r.height / whole.height,
+    };
+  });
+}
+
+// --- comments: pins on the sheet ------------------------------------------
+
+/* The user pins a comment on a sheet, in fullscreen: on words, a rectangle, a
+   point, or the whole of it. A comment is a record on the sheet — not layout —
+   so nothing here can move anything. The pins are the one accepted exception
+   to "nothing paints over a figure", and they are kept small for it.
+
+   A box is stored as fractions of the content's natural box. Nothing the
    browser measured is sent: the holder is the natural box, so a fraction of
-   its rect is a fraction of the figure at any zoom. */
+   its rect is a fraction of the figure at any zoom. Words are stored as
+   themselves, with a few from either side.
+
+   A page in a frame is an origin of its own, and draws its own pins: see
+   frame.js, which the server puts in it. The desk tells it where they go and
+   hears what the user selected. */
 
 const pinsInBar = $('fullscreen-pins-sheet');
 const commentBtn = $('fullscreen-comment');
 const commentHint = $('comment-hint');
+const pickedBtn = $('comment-selection');
 const editorEl = $('comment-editor');
 const editorText = $('comment-text');
 const editorHint = editorEl.querySelector('.hint');
@@ -1364,12 +1647,21 @@ const EDITOR_HINT = editorHint.textContent;
 
 /** Armed: the next drag or click on the figure places a comment. */
 let commentMode = false;
-/** The anchor being typed for, once a spot has been chosen. `undefined` means
- *  no editor is open; `null` is a comment on the whole sheet. */
+/** The anchor being typed for, once a spot has been chosen, and where on
+ *  screen that spot is. `undefined` means no editor is open; `null` is a
+ *  comment on the whole sheet. */
 let pendingAnchor;
+let pendingSpot = null;
 let pendingPin = null;
+/** The words selected now, which the next comment would be on. */
+let picked = null; // { anchor, spot }
+/** The comments a page in a frame has been told to mark. */
+let framePins = [];
 /** The comment whose popover is showing. */
 let openCommentId = null;
+/** What on screen it is by, and the anchor that is a mark for. */
+let popoverAt = null;
+let popoverAnchor = null;
 
 function commentInProgress() {
   return commentMode || !editorEl.hidden;
@@ -1381,26 +1673,19 @@ function fullscreenSheet() {
   if (fullscreenVersion === null) return sheet;
   const record = (sheet.history || []).find((v) => v.n === fullscreenVersion);
   if (!record) { fullscreenVersion = null; return sheet; }
-  return { ...sheet, version: record.n, kind: record.kind, natural_size: record.natural_size,
-    content_url: record.content_url, download_url: record.content_url + '?download',
-    open_comments: (sheet.comments || []).filter((c) => isOpenOn(c, record.n)).length };
-}
-
-/** The server's rule, repeated: a plain comment counts on the version it was
- *  made on; an open question counts on that one and every later one. */
-function isOpenOn(comment, version) {
-  if (comment.resolved_at !== null) return false;
-  if (comment.kind === 'question') return comment.version <= version;
-  return comment.version === version;
+  return { ...sheet, version: record.n, kind: record.kind, natural_size: record.natural_size, pages: record.pages,
+    content_url: record.content_url, download_url: record.download_url,
+    open_comments: sheet.comments.filter((c) => c.open_on.includes(record.n)).length };
 }
 
 const versionSelect = $('fullscreen-version');
 const newVersionBtn = $('fullscreen-new-version');
 versionSelect.addEventListener('change', () => {
+  const wanted = Number(versionSelect.value);
   cancelComment();
   closePopover();
   const latest = sheetsById.get(fullscreenId);
-  fullscreenVersion = Number(versionSelect.value) === latest.version ? null : Number(versionSelect.value);
+  fullscreenVersion = wanted === latest.version ? null : wanted;
   const sheet = fullscreenSheet();
   fillFullscreen(sheet, { keepView: false });
   renderPins(sheet);
@@ -1520,7 +1805,8 @@ $('fullscreen-download').addEventListener('click', () => {
 });
 
 /** Draw every open pin for the sheet under the lamp. Anchored comments go on
- *  the figure; sheet-level ones line up in the bar. */
+ *  the figure; the bar has the rest, and every one on a sheet too long to see
+ *  at once, where it is also the way to them. */
 function renderPins(sheet) {
   sheet = fullscreenSheet() || sheet;
   versionSelect.textContent = '';
@@ -1531,53 +1817,92 @@ function renderPins(sheet) {
     option.selected = record.n === sheet.version;
     versionSelect.appendChild(option);
   }
+  newVersionBtn.hidden = viewing === 'frame'; // its comments would only follow
   newVersionBtn.disabled = startingVersion || fullscreenVersion !== null || commentInProgress();
   setFeedbackButton(sheet);
   pinsLayer.textContent = '';
   pinsInBar.textContent = '';
   if (pendingPin) pinsLayer.appendChild(pendingPin);
-  for (const comment of sheet.comments || []) {
-    if (!isOpenOn(comment, sheet.version)) continue;
-    // A question made on an earlier version is still live here, not hollow:
-    // it is asked of the figure, whichever revision is up.
-    const question = comment.kind === 'question';
-    const hollow = !question && comment.version !== sheet.version;
-    const label = document.createElement('button');
-    label.className = 'pin-label' + (question ? ' question' : '');
-    label.dataset.commentId = comment.id;
-    label.textContent = (hollow ? comment.number + '·v' + comment.version : comment.number) + (question ? '?' : '');
-    label.title = (question ? 'question' + (comment.version !== sheet.version ? ', asked on v' + comment.version : '') + ': '
-      : hollow ? 'made on v' + comment.version + ': ' : '') + comment.text;
-    label.addEventListener('click', (e) => {
-      e.stopPropagation();
-      showPopover(comment.id, label);
-    });
-    if (!comment.anchor) {
-      if (hollow) label.classList.add('hollow');
-      pinsInBar.appendChild(label);
-      continue;
+  const open = sheet.comments.filter((c) => c.open_on.includes(sheet.version));
+  for (const comment of open) {
+    const anchor = spotOn(sheet, comment);
+    const pin = anchor && viewing !== 'frame' ? pinOn(anchor) : null;
+    if (pin) {
+      pin.classList.toggle('question', comment.kind === 'question');
+      (pin.firstChild || pin).appendChild(makeLabel(comment, sheet));
+      pinsLayer.appendChild(pin);
     }
-    const pin = document.createElement('div');
-    const a = comment.anchor;
-    pin.className = 'pin ' + (a.w > 0 || a.h > 0 ? 'rect' : 'point') + (hollow ? ' hollow' : '') + (question ? ' question' : '');
-    placePin(pin, a);
-    pin.appendChild(label);
-    pinsLayer.appendChild(pin);
+    if (!pin || viewing === 'pages' || 'quote' in comment.anchor) pinsInBar.appendChild(makeLabel(comment, sheet));
   }
+  framePins = open.filter((c) => spotOn(sheet, c))
+    .map((c) => ({ id: c.id, label: labelOf(c), question: c.kind === 'question', anchor: c.anchor }));
+  tellPins();
   if (openCommentId !== null) {
     // The labels were just rebuilt. An open popover follows its comment to
     // the new label, and goes away only if the comment itself did.
-    const label = pinLabel(openCommentId);
-    if (label) showPopover(openCommentId, label);
-    else closePopover();
+    if (!open.some((c) => c.id === openCommentId)) closePopover();
+    else showPopover(openCommentId, popoverAt.isConnected === false ? pinLabel(openCommentId) : popoverAt);
   }
 }
 
+/** What of its anchor a comment has on this version. A box on a PDF moves with
+ *  its page, or has gone with it; and words that are gone are gone, though the
+ *  same ones be somewhere else. */
+function spotOn(sheet, comment) {
+  if (sheet.version in comment.moved) return comment.moved[sheet.version];
+  const gone = fullscreenVersion === null && comment.in_file && !comment.in_file_now;
+  return gone && 'quote' in comment.anchor ? null : comment.anchor;
+}
+
+const labelOf = (comment) => comment.number + (comment.kind === 'question' ? '?' : '');
+
+function makeLabel(comment, sheet) {
+  const label = document.createElement('button');
+  label.className = 'pin-label' + (comment.kind === 'question' ? ' question' : '');
+  label.dataset.commentId = comment.id;
+  label.textContent = labelOf(comment);
+  const earlier = comment.version !== sheet.version ? ' made on v' + comment.version : '';
+  label.title = (comment.kind === 'question' ? 'question' + earlier + ': ' : earlier && earlier.slice(1) + ': ') + comment.text;
+  label.addEventListener('click', (e) => {
+    e.stopPropagation();
+    focusSheet();
+    if (viewing === 'frame' && comment.anchor) return tellFrame('show', { id: comment.id });
+    const on = pinLabel(comment.id);
+    if (on !== label) bringIntoView(on);
+    showPopover(comment.id, on);
+  });
+  return label;
+}
+
+/** A figure has nothing to scroll: it is the view that moves. */
+function bringIntoView(label) {
+  if (viewing !== 'figure') return label.scrollIntoView({ block: 'center' });
+  const r = label.getBoundingClientRect();
+  const w = fullscreenStage.clientWidth;
+  const h = fullscreenStage.clientHeight;
+  if (r.left >= 0 && r.right <= w && r.top >= READING_TOP && r.bottom <= h) return;
+  fullscreenView.x += w / 2 - (r.left + r.width / 2);
+  fullscreenView.y += h / 2 - (r.top + r.height / 2);
+  applyFullscreenView();
+}
+
+/** A comment's label: the one on the sheet if there is one, else the bar's. */
 function pinLabel(commentId) {
-  return (
-    pinsLayer.querySelector('[data-comment-id="' + commentId + '"]') ||
-    pinsInBar.querySelector('[data-comment-id="' + commentId + '"]')
-  );
+  const labels = [...pinsLayer.querySelectorAll('.pin-label'), ...pinsInBar.children];
+  return labels.find((label) => label.dataset.commentId === commentId);
+}
+
+/** A mark for an anchor, or null for words that are not on this version. */
+function pinOn(anchor) {
+  const pin = document.createElement('div');
+  if (!('quote' in anchor)) {
+    pin.className = 'pin ' + (anchor.w > 0 || anchor.h > 0 ? 'rect' : 'point');
+    placePin(pin, anchor);
+    return pin;
+  }
+  pin.className = 'pin words';
+  for (const box of linesOf(anchor)) placePin(pin.appendChild(document.createElement('i')), box);
+  return pin.firstChild ? pin : null;
 }
 
 function placePin(pin, a) {
@@ -1587,22 +1912,63 @@ function placePin(pin, a) {
   pin.style.height = a.h * 100 + '%';
 }
 
-/** Enter comment mode, or for a framed sheet go straight to the editor: an
- *  iframe eats pointer events and has no natural box, so it takes comments on
- *  the whole sheet only. */
+const HINTS = {
+  figure: 'drag a rectangle or click a point',
+  pages: 'drag a rectangle or click a point',
+  frame: 'select words, or click what it is about',
+};
+
+/** Comment on the words that are selected, or on what the user does next. */
 function armComment() {
-  const sheet = fullscreenSheet();
-  if (!sheet) return;
+  if (!fullscreenSheet()) return;
   closePopover();
   if (!editorEl.hidden) return editorText.focus();
-  if (FRAME_KINDS.has(sheet.kind)) return openEditor(null);
-  commentMode = !commentMode;
-  fullscreenEl.classList.toggle('commenting', commentMode);
-  commentBtn.classList.toggle('armed', commentMode);
-  commentHint.hidden = !commentMode;
-  newVersionBtn.disabled = startingVersion || fullscreenVersion !== null || commentMode;
+  if (commentMode) return cancelComment();
+  if (picked) return openEditor(picked.anchor, picked.spot);
+  setArmed(true);
 }
 
+function setArmed(on) {
+  commentMode = on;
+  fullscreenEl.classList.toggle('commenting', on);
+  commentBtn.classList.toggle('armed', on);
+  commentHint.textContent = HINTS[viewing] + ' — Enter for the whole sheet, Esc to cancel';
+  commentHint.hidden = !on;
+  newVersionBtn.disabled = startingVersion || fullscreenVersion !== null || on;
+  placePicked();
+  tellFrame('arm', { on });
+}
+
+/** Words were selected, or no longer are. The way to comment on them is put
+ *  beside them. */
+function pick(at) {
+  picked = at;
+  placePicked();
+}
+
+function placePicked() {
+  pickedBtn.hidden = !picked || commentInProgress();
+  if (pickedBtn.hidden) return;
+  const r = picked.spot();
+  putAt(pickedBtn, r.right - pickedBtn.offsetWidth, r.bottom + 8);
+}
+
+/** Put something at a place in the window, or as near as leaves it all in. */
+function putAt(el, left, top) {
+  const pad = 12;
+  el.style.left = Math.max(pad, Math.min(left, window.innerWidth - el.offsetWidth - pad)) + 'px';
+  el.style.top = Math.max(pad, Math.min(top, window.innerHeight - el.offsetHeight - pad)) + 'px';
+}
+
+/** Put something by the spot it is about: beside a rectangle, but under words,
+ *  or over them at the foot of the window, so that they can still be read. */
+function putBy(el, r, anchor) {
+  if (!anchor || !('quote' in anchor)) return putAt(el, r.right + 8, r.top - 6);
+  const under = r.bottom + 8;
+  putAt(el, r.left, under + el.offsetHeight < window.innerHeight ? under : r.top - el.offsetHeight - 8);
+}
+
+pickedBtn.addEventListener('click', armComment);
 commentBtn.addEventListener('click', armComment);
 
 /** Fractions of the figure under a point on screen, clamped to the box. */
@@ -1640,27 +2006,29 @@ function beginCommentDrag(e) {
   });
 }
 
+/** Where a rectangle of the figure is on screen, at any zoom. */
+function boxOnScreen(a) {
+  const r = fullscreenHolder.getBoundingClientRect();
+  return new DOMRect(r.left + a.x * r.width, r.top + a.y * r.height, a.w * r.width, a.h * r.height);
+}
+
 /** Ask for the text. The spot has been chosen; comment mode is over. */
-function openEditor(anchor) {
-  commentMode = false;
-  commentBtn.classList.remove('armed');
-  commentHint.hidden = true;
+function openEditor(anchor, spot = anchor && (() => boxOnScreen(anchor))) {
+  setArmed(false);
   fullscreenEl.classList.add('commenting');
   pendingAnchor = anchor;
-  if (anchor) {
-    if (!pendingPin) {
-      pendingPin = document.createElement('div');
-      pinsLayer.appendChild(pendingPin);
-    }
-    pendingPin.className = 'pin pending ' + (anchor.w > 0 || anchor.h > 0 ? 'rect' : 'point');
-    placePin(pendingPin, anchor);
-  } else if (pendingPin) {
-    pendingPin.remove();
-    pendingPin = null;
+  pendingSpot = spot;
+  if (pendingPin) pendingPin.remove();
+  pendingPin = anchor && viewing !== 'frame' ? pinOn(anchor) : null;
+  if (pendingPin) {
+    pendingPin.classList.add('pending');
+    pinsLayer.appendChild(pendingPin);
   }
+  tellPins();
   editorHint.textContent = anchor ? EDITOR_HINT : 'On the whole sheet · ' + EDITOR_HINT;
   editorEl.hidden = false;
   newVersionBtn.disabled = true;
+  pick(null);
   positionEditor();
   editorText.focus();
 }
@@ -1668,26 +2036,14 @@ function openEditor(anchor) {
 /** Keep the editor beside its spot as the figure pans and zooms. */
 function positionEditor() {
   if (editorEl.hidden) return;
-  const pad = 12;
-  let left;
-  let top;
-  if (pendingAnchor) {
-    const r = fullscreenHolder.getBoundingClientRect();
-    left = r.left + (pendingAnchor.x + pendingAnchor.w) * r.width + pad;
-    top = r.top + pendingAnchor.y * r.height;
-  } else {
-    left = (window.innerWidth - editorEl.offsetWidth) / 2;
-    top = 64;
-  }
-  left = Math.max(pad, Math.min(left, window.innerWidth - editorEl.offsetWidth - pad));
-  top = Math.max(pad, Math.min(top, window.innerHeight - editorEl.offsetHeight - pad));
-  editorEl.style.left = left + 'px';
-  editorEl.style.top = top + 'px';
+  if (pendingSpot) putBy(editorEl, pendingSpot(), pendingAnchor);
+  else putAt(editorEl, (window.innerWidth - editorEl.offsetWidth) / 2, READING_TOP);
 }
 
-function cancelComment() {
-  commentMode = false;
+/** The comment being written is no longer: it was given up, or `saved`. */
+function cancelComment(saved) {
   pendingAnchor = undefined;
+  pendingSpot = null;
   if (pendingPin) {
     pendingPin.remove();
     pendingPin = null;
@@ -1695,16 +2051,28 @@ function cancelComment() {
   editorEl.hidden = true;
   editorText.value = '';
   editorHint.textContent = EDITOR_HINT;
-  commentHint.hidden = true;
-  commentBtn.classList.remove('armed');
-  fullscreenEl.classList.remove('commenting');
-  newVersionBtn.disabled = startingVersion || fullscreenVersion !== null;
+  picked = null;
+  setArmed(false);
+  tellPins();
+  focusSheet();
   if (reloadPending) location.reload();
+  // On to the version that came meanwhile, unless what was just written is
+  // only on this one, as a box on a figure is.
+  const sheet = heldBack && sheetsById.get(fullscreenId);
+  heldBack = false;
+  if (!sheet || (saved && !saved.open_on.includes(sheet.version))) return;
+  fullscreenVersion = null;
+  fillFullscreen(sheet, { keepView: true });
+  renderPins(sheet);
 }
+
+let saving = false; // the desk reads a dense PDF first, which takes a while
 
 async function saveComment() {
   const text = editorText.value.trim();
-  if (!text || pendingAnchor === undefined || fullscreenId === null) return;
+  if (!text || pendingAnchor === undefined || fullscreenId === null || saving) return;
+  saving = true;
+  editorHint.textContent = 'saving…';
   try {
     const { sheet } = await apiPost('/api/comments', {
       op: 'add',
@@ -1713,11 +2081,13 @@ async function saveComment() {
       anchor: pendingAnchor,
       text,
     });
-    cancelComment();
+    cancelComment(sheet.comments.at(-1));
     changeInPlace(sheet);
   } catch (err) {
     console.error('comment', err);
     editorHint.textContent = String(err.message || err);
+  } finally {
+    saving = false;
   }
 }
 
@@ -1739,27 +2109,33 @@ function showPopover(commentId, at) {
   const comment = sheet && (sheet.comments || []).find((c) => c.id === commentId);
   if (!comment) return;
   openCommentId = commentId;
-  // Only the open pin shows its outline when it was made on an older version.
-  for (const el of pinsLayer.querySelectorAll('.pin.open')) el.classList.remove('open');
-  const pin = at.closest('.pin');
-  if (pin) pin.classList.add('open');
+  popoverAt = at;
   const question = comment.kind === 'question';
-  const hollow = comment.version !== sheet.version;
+  const earlier = comment.version !== sheet.version;
+  // Only a comment with nowhere on the sheet to be is opened from the bar.
+  const lost = comment.anchor && at.parentNode === pinsInBar;
+  const words = lost && (comment.anchor.quote || comment.anchor.text);
+  popoverAnchor = lost ? null : comment.anchor;
   $('comment-popover-head').textContent =
     '#' + comment.number + (question ? ' · question' : '') + ' · ' +
-    (hollow ? (question ? 'asked' : 'made') + ' on v' + comment.version + ', now v' + sheet.version : 'v' + comment.version) +
-    (comment.anchor ? '' : ' · whole sheet');
+    (earlier ? (question ? 'asked' : 'made') + ' on v' + comment.version + ', now v' + sheet.version : 'v' + comment.version) +
+    (lost ? ' · no longer here' + (words ? ': “' + words + '”' : '') : comment.anchor ? '' : ' · whole sheet');
   $('comment-popover-text').textContent = comment.text;
   renderThread(comment);
   popoverEl.hidden = false;
-  const r = at.getBoundingClientRect();
-  const pad = 12;
-  let left = r.right + 8;
-  let top = r.top - 6;
-  left = Math.max(pad, Math.min(left, window.innerWidth - popoverEl.offsetWidth - pad));
-  top = Math.max(pad, Math.min(top, window.innerHeight - popoverEl.offsetHeight - pad));
-  popoverEl.style.left = left + 'px';
-  popoverEl.style.top = top + 'px';
+  followPopover();
+}
+
+function followPopover() {
+  if (openCommentId === null) return;
+  let spot = popoverAt;
+  const marks = popoverAt.closest && popoverAt.closest('.pin.words');
+  if (marks) {
+    // The label is on the first line of the words, and they may run to more.
+    spot = document.createRange();
+    spot.selectNodeContents(marks);
+  }
+  putBy(popoverEl, spot.getBoundingClientRect(), popoverAnchor);
 }
 
 /** A question's thread under its text, and a box to follow up in. The
@@ -1784,7 +2160,8 @@ function renderThread(comment) {
   }
   threadEl.hidden = replies.length === 0;
   replyEl.hidden = comment.kind !== 'question';
-  if (replyEl.hidden) replyText.value = '';
+  if (replyText.dataset.on !== comment.id) replyText.value = '';
+  replyText.dataset.on = comment.id;
 }
 
 const replyText = $('comment-reply-text');
@@ -1824,7 +2201,6 @@ replyText.addEventListener('keydown', (e) => {
 
 function closePopover() {
   openCommentId = null;
-  for (const el of pinsLayer.querySelectorAll('.pin.open')) el.classList.remove('open');
   popoverEl.hidden = true;
 }
 
@@ -1843,6 +2219,67 @@ async function commentOp(op) {
 
 $('comment-resolve').addEventListener('click', () => commentOp('resolve'));
 $('comment-remove').addEventListener('click', () => commentOp('remove'));
+
+// --- pages in frames ------------------------------------------------------
+
+/** Say something to the page in the frame under the lamp. Its origin has no
+ *  name to address, and nothing it is told is worth keeping from it: never
+ *  what a comment says, only where one is. */
+function tellFrame(desk, more) {
+  const frame = viewing === 'frame' && fullscreenHolder.querySelector('iframe');
+  if (frame) frame.contentWindow.postMessage({ desk, ...more }, '*');
+}
+
+function tellPins() {
+  tellFrame('pins', { pins: framePins, pending: pendingAnchor || null });
+}
+
+/* What a page in a frame says. It may be any page at all, saying anything at
+   all, so it is known by its window, and what it can bring about is only what
+   the user could undo: nothing is saved but by a key pressed in the editor. */
+window.addEventListener('message', (e) => {
+  const frame = [...document.querySelectorAll('iframe')].find((f) => f.contentWindow === e.source);
+  const told = e.data;
+  if (!frame || !told) return;
+  const onScreen = (box) => {
+    const r = frame.getBoundingClientRect();
+    const k = r.width / frame.offsetWidth;
+    return new DOMRect(r.left + box.x * k, r.top + box.y * k, box.w * k, box.h * k);
+  };
+  // Nothing at all is as good a thing to pick as any: it is the whole sheet.
+  const chosen = (at) => at && at.box && { anchor: at.anchor, spot: () => onScreen(at.box) };
+
+  if (told.desk === 'pinch') {
+    const { x, y } = onScreen(told);
+    const factor = told.by || wheelZoom(told.dy, 0.01);
+    if (Number.isFinite(x + y + factor)) pinchAt(x, y, factor);
+  } else if (told.desk === 'key' && told.key === 'Escape') {
+    escape();
+  }
+  if (!fullscreenHolder.contains(frame)) return;
+  if (told.desk === 'ready') {
+    frame.dataset.ready = '';
+    pick(null);
+    tellPins();
+    if (commentMode) tellFrame('arm', { on: true });
+    if (editorEl.hidden && popoverEl.hidden) focusSheet();
+  } else if (told.desk === 'selected') {
+    pick(chosen(told.at));
+  } else if (told.desk === 'picked' && commentMode) {
+    const { anchor = null, spot } = chosen(told.at) || {};
+    openEditor(anchor, spot);
+  } else if (told.desk === 'key' && told.key === 'c') {
+    if (told.at) pick(chosen(told.at));
+    armComment();
+  } else if (told.desk === 'key' && told.key === 'Enter' && commentMode) {
+    openEditor(null);
+  } else if (told.desk === 'moved') {
+    if (!popoverEl.contains(document.activeElement)) closePopover();
+    pickedBtn.hidden = true; // until it says where the words are now
+  } else if (told.desk === 'pin') {
+    showPopover(told.id, told.box ? { getBoundingClientRect: () => onScreen(told.box) } : pinLabel(told.id));
+  }
+});
 
 // --- wheel, pinch, keys ---------------------------------------------------
 
@@ -1929,23 +2366,29 @@ viewportEl.addEventListener(
   { passive: false }
 );
 
-window.addEventListener('keydown', (e) => {
-  if (e.target.matches('input, textarea')) return;
-  if (e.key === 'Escape') {
-    if (!fullscreenEl.hidden) {
-      // A comment in progress is what Escape cancels; the next one closes
-      // the view, as before.
-      if (commentInProgress()) return cancelComment();
-      if (!popoverEl.hidden) return closePopover();
-      return closeFullscreen();
-    }
-    if (!trashPanel.hidden) return (trashPanel.hidden = true);
-    if (activeId !== null) return deactivate();
-    if (anyPileOpen()) return layoutOp('close_piles', {});
+/** Leave whatever is uppermost. */
+function escape() {
+  if (!fullscreenEl.hidden) {
+    // A comment in progress is what Escape cancels; the next one closes the
+    // view, as before.
+    if (commentInProgress()) return cancelComment();
+    if (!popoverEl.hidden) return closePopover();
+    return closeFullscreen();
   }
+  if (!trashPanel.hidden) return (trashPanel.hidden = true);
+  if (activeId !== null) return deactivate();
+  if (anyPileOpen()) layoutOp('close_piles', {});
+}
+
+window.addEventListener('keydown', (e) => {
+  // With one of these held it is the browser's key: Cmd-C copies.
+  if (e.target.matches('input, textarea') || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === 'Escape') return escape();
   if (!fullscreenEl.hidden) {
     if (e.key === 'c') armComment();
-    if (e.key === 'Enter' && commentMode) openEditor(null);
+    else if (e.key === 'Enter' && commentMode) openEditor(null);
+    else return;
+    e.preventDefault(); // or it would be the first thing typed in the editor
     return;
   }
   // The sheet the user clicked goes in the trash. Same act as its ×, and as
@@ -2028,6 +2471,11 @@ function listen() {
   source.addEventListener('open', () => {
     setLink(true);
     reopenDelay = RECONNECT_MIN_MS;
+    // A figure that was on its way when it dropped is fetched again, and as a
+    // new image: Safari does not ask twice for one that failed.
+    for (const note of document.querySelectorAll('.sheet-body > .sheet-broken, .preview > .sheet-broken')) {
+      note.parentElement.dataset.kind = '';
+    }
     // Whatever happened while the stream was down, this catches the desk up.
     refresh().catch(() => {});
   });
@@ -2077,7 +2525,18 @@ function reopen(source) {
 
 // A window that shrank can leave the desk clamped against a bound that has
 // moved. Re-clamping is not persisted: the desk did not change, the window did.
-window.addEventListener('resize', () => setView(view, { persist: false }));
+function onResize() {
+  setView(view, { persist: false });
+  if (!fullscreenEl.hidden) applyFullscreenView();
+}
+window.addEventListener('resize', onResize);
+
+/** A window moved to a screen with finer pixels, or coarser, is not resized. */
+function onDensity() {
+  const same = window.matchMedia('(resolution: ' + window.devicePixelRatio + 'dppx)');
+  same.addEventListener('change', () => { onDensity(); onResize(); }, { once: true });
+}
+onDensity();
 
 // A laptop that slept through the outage should not have to be reloaded.
 document.addEventListener('visibilitychange', () => {

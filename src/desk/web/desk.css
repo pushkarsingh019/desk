@@ -185,7 +185,11 @@ button:active { transform: translateY(1px); }
 }
 #viewport.panning { cursor: grabbing; }
 
-#surface {
+/* What zooms is on a slide: a layer the GPU moves and stretches without its
+   being drawn again. zoom.js puts the scale on what is in it instead, and so
+   says when it is. Nothing else may scale the slide's contents, or be a layer
+   of its own among them: it would be drawn once, and stretched ever after. */
+.slide, #surface {
   position: absolute;
   top: 0;
   left: 0;
@@ -193,12 +197,7 @@ button:active { transform: translateY(1px); }
   height: 0;
   transform-origin: 0 0;
 }
-/* Promoted to its own layer only while the view is moving. The browser draws
-   a promoted layer once, at the scale it was promoted at, and every zoom after
-   that only stretches the picture — permanently promoted, an SVG at 800% was a
-   100% bitmap magnified eight times. desk.js lifts `moving` once the view has
-   been still for a moment, and everything is redrawn at the scale it is now. */
-#surface.moving { will-change: transform; }
+.slide { will-change: transform; }
 
 /* The slab. A child of the transformed surface, so it pans and zooms with the
    sheets for free. Its size in desk units is written by desk.js. */
@@ -351,7 +350,21 @@ body.zoomed-in #grain { opacity: 0; }
   border: 0;
   background: var(--paper);
 }
-.sheet-body img { object-fit: contain; }
+.sheet-body img, .sheet-body canvas { object-fit: contain; }
+/* Once an image has changed size, Safari draws every one on the page coarsely
+   for as long as anything on it moves, and the steam always does. Not these. */
+img { image-rendering: optimizeQuality; }
+/* A figure's picture of itself, for seeing it small: see zoom.js. */
+.sheet-body canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--paper);
+  visibility: hidden;
+}
+.sheet-body.pictured canvas { visibility: visible; }
+.sheet-body.pictured img { visibility: hidden; }
 
 .sheet-broken {
   position: absolute;
@@ -526,13 +539,21 @@ body.dragging .pile .sheet-shield { display: block; }
   cursor: grab;
 }
 .inbox-item .preview {
+  position: relative;
   height: 92px;
   background: var(--paper);
   border: 1px solid var(--paper-edge);
-  display: block;
-  width: 100%;
-  object-fit: contain;
+  overflow: hidden;
   pointer-events: none;
+}
+.inbox-item .preview img { display: block; width: 100%; height: 100%; object-fit: contain; }
+/* A page, seen from far enough away to be known by its shape. */
+.inbox-item .preview iframe {
+  width: 400%;
+  height: 400%;
+  border: 0;
+  transform: scale(.25);
+  transform-origin: 0 0;
 }
 .inbox-item .preview-generic {
   display: flex;
@@ -888,21 +909,56 @@ body.stale #mug-body { animation: mug-alarm 3s ease-in-out infinite; }
     rgba(12, 9, 7, .975);
 }
 #fullscreen[hidden] { display: none; }
-#fullscreen-stage { position: absolute; inset: 0; overflow: hidden; cursor: grab; }
+#fullscreen-stage { position: absolute; inset: 0; overflow: hidden; cursor: grab; outline: none; }
+/* Pages are read by scrolling; the scrollbar says how far in one is. */
+#fullscreen[data-viewing="pages"] #fullscreen-stage { overflow: auto; }
+#fullscreen[data-viewing="frame"] #fullscreen-stage { cursor: default; }
 #fullscreen-stage.panning { cursor: grabbing; }
 #fullscreen-holder {
   position: absolute;
   top: 0;
   left: 0;
   transform-origin: 0 0;
-  /* Overwritten inline by desk.js with 1/scale on every zoom; the pins read
-     it by inheritance, so it must be set here and never on the layer. */
-  --pin-scale: 1;
+}
+/* The paper is what is in the holder: one figure, one document, or each page
+   of a PDF, placed by desk.js. */
+#fullscreen-holder img,
+#fullscreen-holder iframe {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
   background: var(--paper);
   box-shadow: 0 2px 3px rgba(0, 0, 0, .5), 0 44px 84px -22px rgba(0, 0, 0, .8);
 }
-#fullscreen-holder img,
-#fullscreen-holder iframe { display: block; width: 100%; height: 100%; border: 0; }
+/* Part of a PDF's page, drawn finer, over the picture of the whole. */
+.sheet-body .part,
+#fullscreen-holder .part {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  background: none;
+  box-shadow: none;
+}
+/* The words of a PDF, unseen, over the picture of them. Only the words take
+   the pointer: a drag that starts anywhere else moves the page. */
+#fullscreen-words { position: absolute; inset: 0; pointer-events: none; }
+#fullscreen-words span {
+  position: absolute;
+  pointer-events: auto;
+  transform-origin: 0 0;
+  font-family: sans-serif;
+  line-height: 1;
+  white-space: pre;
+  color: transparent;
+  cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#fullscreen-words ::selection { background: rgba(0, 100, 220, .3); }
 #fullscreen-bar {
   position: absolute;
   top: 12px;
@@ -927,30 +983,30 @@ body.stale #mug-body { animation: mug-alarm 3s ease-in-out infinite; }
 
 /* --- comments: pins over the figure ----------------------------------- */
 
-/* The one accepted exception to "nothing paints over a figure". The layer
-   lives inside the scaled holder, so a pin's position is a plain percentage
-   of the figure; each pin then undoes the holder's scale on itself, so the
-   mark stays the same few pixels at any zoom. Nothing here is animated. */
+/* The one accepted exception to "nothing paints over a figure". desk.js keeps
+   the layer exactly over the holder, at the size it is seen at, so a pin's
+   position is a plain percentage of the figure and the mark stays the same few
+   pixels at any zoom. Nothing here is animated. */
 #fullscreen-pins {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
   pointer-events: none;
 }
-#fullscreen.commenting #fullscreen-pins { pointer-events: auto; cursor: crosshair; }
-#fullscreen.commenting #fullscreen-stage { cursor: crosshair; }
+#fullscreen.commenting:not([data-viewing="frame"]) #fullscreen-pins { pointer-events: auto; cursor: crosshair; }
+#fullscreen.commenting:not([data-viewing="frame"]) #fullscreen-stage { cursor: crosshair; }
 
 .pin { position: absolute; pointer-events: none; }
 /* A thin outline for a rectangle, with a pale halo so it shows on a dark
-   figure as well as a white one. Both widths are scaled back to 1px. */
+   figure as well as a white one. */
 .pin.rect {
-  border: calc(1.5px * var(--pin-scale)) solid var(--pin);
-  border-radius: calc(2px * var(--pin-scale));
-  box-shadow: 0 0 0 calc(1px * var(--pin-scale)) var(--pin-halo);
+  border: 1.5px solid var(--pin);
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px var(--pin-halo);
 }
-.pin.hollow.rect { border-style: dashed; }
-/* An older-version rectangle keeps its box, so the label does not move, but
-   draws its outline only while its popover is open. */
-.pin.hollow.rect:not(.open) { border-color: transparent; box-shadow: none; }
+/* Words on a PDF are tinted a line at a time. */
+.pin.words { inset: 0; }
+.pin.words i { position: absolute; background: rgba(194, 37, 92, .2); }
 .pin.pending.rect { border-style: dashed; box-shadow: none; }
 
 /* The numbered circle, at the rectangle's top-left corner or on the point. */
@@ -958,8 +1014,7 @@ body.stale #mug-body { animation: mug-alarm 3s ease-in-out infinite; }
   position: absolute;
   left: 0;
   top: 0;
-  transform: translate(-50%, -50%) scale(var(--pin-scale));
-  transform-origin: center;
+  transform: translate(-50%, -50%);
   pointer-events: auto;
   min-width: 20px;
   height: 20px;
@@ -976,14 +1031,7 @@ body.stale #mug-body { animation: mug-alarm 3s ease-in-out infinite; }
   cursor: pointer;
 }
 .pin-label:hover { background: var(--pin); filter: brightness(1.15); }
-.pin-label:active { transform: translate(-50%, -50%) scale(var(--pin-scale)); }
-/* A pin made on an older version is demoted to a hollow label that says which. */
-.pin.hollow .pin-label,
-.pin-label.hollow {
-  background: var(--pin-hollow);
-  color: var(--pin);
-  border-color: var(--pin);
-}
+.pin-label:active { transform: translate(-50%, -50%); }
 /* A question's pin: the same ink, a ring instead of a disc, so that a thing
    asked reads differently from a thing wanted. It stays on every later
    version until the user resolves it. */
@@ -1001,25 +1049,28 @@ body.stale #mug-body { animation: mug-alarm 3s ease-in-out infinite; }
   position: absolute;
   left: 0;
   top: 0;
-  width: calc(10px * var(--pin-scale));
-  height: calc(10px * var(--pin-scale));
-  margin: calc(-5px * var(--pin-scale)) 0 0 calc(-5px * var(--pin-scale));
-  border: calc(1.5px * var(--pin-scale)) solid var(--pin);
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  border: 1.5px solid var(--pin);
   border-radius: 50%;
   background: var(--pin-halo);
 }
 
-/* Comments on the whole sheet line up in the bar instead. */
-#fullscreen-pins-sheet { display: flex; gap: 4px; }
+/* Comments on the whole sheet line up in the bar instead, and with them every
+   comment on a document. */
+/* Two rows of them, and the top of a third to say that there are more. */
+#fullscreen-pins-sheet { display: flex; flex-wrap: wrap; gap: 4px; max-width: 260px; max-height: 52px; overflow: auto; }
 #fullscreen-pins-sheet:empty { display: none; }
 #fullscreen-pins-sheet .pin-label { position: static; transform: none; }
 #fullscreen-pins-sheet .pin-label:active { transform: translateY(1px); }
 #fullscreen-comment.armed { box-shadow: 0 0 0 2px var(--accent); }
 
+/* Under the bar, which reaches past the middle of a small window. */
 #comment-hint,
 #feedback-note {
   position: absolute;
-  top: 16px;
+  top: 60px;
   left: 50%;
   transform: translateX(-50%);
   padding: 6px 12px;
@@ -1031,6 +1082,7 @@ body.stale #mug-body { animation: mug-alarm 3s ease-in-out infinite; }
   white-space: nowrap;
   pointer-events: none;
 }
+#comment-selection { position: absolute; z-index: 110; }
 #comment-hint[hidden],
 #feedback-note[hidden] { display: none; }
 #fullscreen-feedback:disabled { opacity: .45; cursor: default; }

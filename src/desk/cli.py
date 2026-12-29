@@ -25,6 +25,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -36,8 +37,9 @@ import urllib.request
 from pathlib import Path
 
 from desk.server import DEFAULT_PORT, resolve_host, tailscale_name
-from desk.store import ALLOWED_EXTENSIONS, FRAME_KINDS, check_origin, check_publishable
-from desk.store import PublishError, canonical_source_path, is_open_on, is_under
+from desk.render import pdf_box
+from desk.store import ALLOWED_EXTENSIONS, anchor_shape, check_origin, check_publishable
+from desk.store import PublishError, canonical_source_path, is_under
 
 #: How recently a file must have been touched to count as "produced in this
 #: session" when `/desk` is called with no argument.
@@ -312,6 +314,12 @@ def cmd_feedback(args) -> int:
     Waiting reads and nothing else — it never writes, resolves, or removes a
     comment, and nothing reaches the agent until the user asks.
     """
+    if isinstance(args.wait, str):
+        # What follows a path here is how long, or a path too many.
+        minutes = DEFAULT_WAIT_MINUTES if args.path is None else minutes_or_path(args.path)
+        if isinstance(minutes, str):
+            raise SystemExit(f"desk: feedback waits on one path, not both {args.wait} and {minutes}")
+        args.path, args.wait = args.wait, minutes
     base, state = running_desk("so there is no feedback to read")
     sheets, scope, wanted = sheets_in_scope(state, args.path, args.all, args.directory)
 
@@ -405,7 +413,7 @@ def sheets_in_scope(state: dict, path, everything: bool, directory) -> tuple[lis
 
 
 #: The manifest format. Bump when a reader of an old bundle would misread a new one.
-EXPORT_SCHEMA = 1
+EXPORT_SCHEMA = 2
 
 
 def cmd_export(args) -> int:
@@ -466,7 +474,7 @@ def cmd_export(args) -> int:
             rel_file = rel_dir / f"v{n}.{sheet['kind']}"
             # `?download` is the bytes as published: a PDF is shown as a PNG
             # and markdown as a page, and an export wants neither.
-            fetch(base + record["content_url"] + "?download", out / rel_file)
+            fetch(base + record["download_url"], out / rel_file)
             files += 1
             versions.append(
                 {
@@ -495,8 +503,8 @@ def cmd_export(args) -> int:
                         "version": c["version"],
                         "resolved_version": c.get("resolved_version"),
                         "anchor": c["anchor"],
-                        "location": location_of(c["anchor"]),
-                        "pixels_on_version": pixels_of(c["anchor"], c.get("natural_size")),
+                        "in_file": c.get("in_file"),
+                        **where_on(c["anchor"], c.get("natural_size"), pages_of(sheet, c["version"])),
                         "text": c["text"],
                         "created_at": c["created_at"],
                         "resolved_at": c["resolved_at"],
@@ -532,8 +540,8 @@ What one person said about some figures, and what the figures looked like
 when they said it. Written by `desk export`; nothing here needs the desk to
 read.
 
-`manifest.json` lists the sheets. A **sheet** is one figure, identified by
-its `source_path` on the machine it was made on (`origin` names that
+`manifest.json` lists the sheets. A **sheet** is one file — a figure, or a
+document — identified by its `source_path` on the machine it was made on (`origin` names that
 machine when it was not the exporting one). Each sheet has:
 
 - `versions` — every revision this export knows about, oldest first.
@@ -544,12 +552,22 @@ machine when it was not the exporting one). Each sheet has:
   open and resolved alike. `version` is the revision it was made on;
   `resolved_version` is the revision on screen when the user resolved it,
   or null while it is open (or when it was resolved before the desk recorded
-  this). `anchor` is where, as a rectangle in fractions `0..1` of the
-  figure's natural box — `w` and `h` of 0 is a point, null is the whole
-  sheet — and `pixels_on_version` is the same against the natural size of
-  the version it was made on, when that could be read: pixels for an SVG or
-  PNG, points from the top-left for a PDF. `location` is a
-  coarse word for the spot. `text` is what the user said. `kind` is
+  this). `anchor` is what it was pinned to; null is the whole sheet.
+  - `quote`, with the words `before` and `after` it, is a passage the user
+    selected. `in_file` is the lines of the file, or the pages of the PDF, that
+    it is on; null when the file does not hold the words, because a script
+    puts them on the page.
+  - `x`, `y`, `w`, `h` alone are a rectangle in fractions `0..1` of the
+    figure's natural box; `w` and `h` of 0 is a point. `pixels_on_version` is
+    the same against the natural size of the version it was made on, when
+    that could be read: pixels for an SVG or PNG, points from the top left
+    for a PDF, and of the one `page` it names when there is more than one.
+    `location` is a coarse word for the spot.
+  - `element`, an opening tag, is one thing on an HTML or markdown page, the
+    `nth` with that tag name from 0; `text` is the start of its text, `before`
+    and `after` the words either side of it, and the rectangle is in fractions
+    of it.
+  A comment's own `text` is what the user said. `kind` is
   `comment` or `question`: a question is one the user asked rather than
   a change they wanted, and it stays open across versions until they
   resolve it. `replies` is its thread, in order, each with `author`
@@ -584,6 +602,14 @@ def wait_for_feedback(base: str, scope: dict, seconds: float) -> dict | None:
             return sheet
 
 
+def minutes_or_path(value: str) -> float | str:
+    """What follows `--wait`: how long, or the path, which is as natural there."""
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
 def _minutes(minutes: float) -> str:
     if minutes < 1:
         return f"{minutes * 60:g} seconds"
@@ -602,7 +628,7 @@ def feedback_path(path: str, directory: str | None) -> str:
 
 def feedback_for(sheet: dict) -> dict:
     """One sheet's open comments, each with where it is in every useful term."""
-    comments = [c for c in sheet.get("comments", []) if is_open_on(c, sheet["version"])]
+    comments = [c for c in sheet.get("comments", []) if sheet["version"] in c["open_on"]]
     return {
         "source_path": sheet["source_path"],
         "name": sheet["name"],
@@ -610,17 +636,20 @@ def feedback_for(sheet: dict) -> dict:
         "kind": sheet["kind"],
         "version": sheet["version"],
         "natural_size": sheet.get("natural_size"),
+        "pages": len(sheet["pages"]) if sheet.get("pages") else None,
         "comments": [comment_for(sheet, c) for c in comments],
     }
 
 
 def comment_for(sheet: dict, comment: dict) -> dict:
     retained = comment["version"] in sheet["versions"]
-    on_commented = (
-        pixels_of(comment["anchor"], comment.get("natural_size"))
-        if retained and comment["version"] != sheet["version"]
-        else None
-    )
+    earlier = retained and comment["version"] != sheet["version"]
+    then = where_on(comment["anchor"], comment.get("natural_size"), pages_of(sheet, comment["version"]))
+    # A box on a PDF is where its page is now, and nowhere if that is gone.
+    anchor = (comment.get("moved") or {}).get(str(sheet["version"]), comment["anchor"])
+    now = where_on(anchor, sheet.get("natural_size"), sheet.get("pages"))
+    if anchor is None and comment["anchor"] is not None:
+        now["location"] = "a page no longer in it"
     return {
         "id": comment["id"],
         "number": comment["number"],
@@ -628,12 +657,52 @@ def comment_for(sheet: dict, comment: dict) -> dict:
         "version": comment["version"],
         "retained": retained,
         "anchor": comment["anchor"],
-        "pixels": pixels_of(comment["anchor"], sheet.get("natural_size")),
-        "pixels_on_version": on_commented,
-        "location": location_of(comment["anchor"]),
+        "anchor_now": anchor,
+        "location": now["location"],
+        "page": now["page"],
+        "pixels": now["pixels_on_version"],
+        "pixels_on_version": then["pixels_on_version"] if earlier else None,
+        "in_file": comment.get("in_file_now"),
+        "in_file_on_version": comment.get("in_file") if earlier else None,
         "text": comment["text"],
         "replies": list(comment.get("replies") or []),
     }
+
+
+def pages_of(sheet: dict, version: int) -> list[dict] | None:
+    """The pages of one retained version of a PDF."""
+    return next((v.get("pages") for v in sheet.get("history", []) if v["n"] == version), None)
+
+
+def where_on(anchor, size, pages) -> dict:
+    """An anchor against one version: a coarse word for the spot, the box in
+    whole pixels, and the page those are of when there is more than one."""
+    shape = anchor and anchor_shape(anchor)
+    if shape == "passage":
+        return {"location": "a passage", "page": None, "pixels_on_version": None}
+    page = None
+    if shape == "box" and pages and len(pages) > 1:
+        number, anchor = on_page(anchor, pages)
+        size = pages[number - 1]
+        page = {"number": number, "w": size["w"], "h": size["h"]}
+    return {
+        "location": location_of(anchor),
+        "page": page,
+        "pixels_on_version": pixels_of(anchor, size if shape == "box" else None),
+    }
+
+
+def on_page(box: dict, pages: list[dict]) -> tuple[int, dict]:
+    """A rectangle of a PDF's stacked pages as the page it starts on, and the
+    rectangle of that page. What runs on past the page is left off."""
+    stack = pdf_box(pages)
+    x0, x1 = box["x"] * stack["w"], (box["x"] + box["w"]) * stack["w"]
+    y0, y1 = box["y"] * stack["h"], (box["y"] + box["h"]) * stack["h"]
+    number = sum(page["y"] <= y0 for page in pages)
+    page = pages[number - 1]
+    left, right = (min(v / page["w"], 1.0) for v in (x0, x1))
+    upper, lower = (min((v - page["y"]) / page["h"], 1.0) for v in (y0, y1))
+    return number, {"x": left, "y": upper, "w": right - left, "h": lower - upper}
 
 
 def pixels_of(anchor, size) -> dict | None:
@@ -650,8 +719,10 @@ def pixels_of(anchor, size) -> dict | None:
 
 def location_of(anchor) -> str:
     """A coarse verbal location from a three-by-three grid of the box."""
-    if anchor is None or (anchor["w"] >= 0.9 and anchor["h"] >= 0.9):
+    if anchor is None:
         return "whole sheet"
+    if anchor["w"] >= 0.9 and anchor["h"] >= 0.9:
+        return "all of it"
     cx = anchor["x"] + anchor["w"] / 2
     cy = anchor["y"] + anchor["h"] / 2
     col = 0 if cx < 1 / 3 else 1 if cx < 2 / 3 else 2
@@ -666,7 +737,7 @@ def location_of(anchor) -> str:
 
 
 def format_feedback(report: dict) -> str:
-    size = report["natural_size"]
+    size, pages = report["natural_size"], report["pages"]
     lines = [report["source_path"]]
     if report["origin"]:
         lines.append(
@@ -678,26 +749,18 @@ def format_feedback(report: dict) -> str:
     if questions:
         counts.append(_count(questions, "open question"))
     about = f"  v{report['version']} · " + " · ".join(counts)
-    about += f" · {_size(size)} {_unit(report['kind'])}" if size else " · natural size not available"
+    if pages and pages > 1:
+        about += f" · {pages} pages"
+    elif size:
+        about += f" · {_size(size)} {_unit(report['kind'])}"
+    elif report["kind"] not in PAGE_KINDS:
+        about += " · natural size not available"
     lines.append(about)
     for c in report["comments"]:
         made_on = f"on v{c['version']}" + ("" if c["retained"] else ", no longer retained")
         what = "question " if c["kind"] == "question" else ""
-        lines.append(f"  #{c['number']}  {what}{made_on} — {c['location']}")
-        a = c["anchor"]
-        if a is not None:
-            lines.append(f"      fractions: {_span(a, 1, 1, '{:.3f}', note=True)}")
-            if c["pixels"]:
-                lines.append(
-                    f"      {_unit(report['kind'], long=True)} on v{report['version']}: "
-                    f"{_span(a, size['w'], size['h'], '{:d}')} (of {_size(size)})"
-                )
-            else:
-                lines.append(f"      pixels: not available — {_no_size(report['kind'])}")
-            if c["pixels_on_version"]:
-                p = c["pixels_on_version"]
-                on = {"x": p["x"], "y": p["y"], "w": p["w"], "h": p["h"]}
-                lines.append(f"      {_unit(report['kind'], long=True)} on v{c['version']}: {_pixel_span(on)}")
+        lines.append(f"  #{c['number']}  {what}{made_on} — {_where(report, c)}")
+        lines.extend(f"      {line}" for line in _anchor_lines(report, c))
         for line in c["text"].splitlines() or [""]:
             lines.append(f"      {line}")
         for reply in c["replies"]:
@@ -709,6 +772,79 @@ def format_feedback(report: dict) -> str:
             if not c["replies"] or c["replies"][-1]["author"] == "user":
                 lines.append(f"      (unanswered — run: desk answer {report['source_path']} {c['number']} \"...\")")
     return "\n".join(lines)
+
+
+#: The kinds that are a page, as long as its window is narrow, and so have no
+#: natural size to report.
+PAGE_KINDS = ("html", "md")
+
+
+def _where(report: dict, c: dict) -> str:
+    """Where a comment is, in words: the most exact ones there are for it."""
+    a = c["anchor"]
+    shape = a and anchor_shape(a)
+    now, then = _in_file(c["in_file"]), _in_file(c["in_file_on_version"])
+    before = f" ({then} on v{c['version']})" if then and then != now else ""
+    if a is None or shape == "box":
+        return (f"page {c['page']['number']}, " if c["page"] else "") + c["location"] + before
+    if shape == "element":
+        # Inlined pictures are all alike as far as their tags are kept.
+        tag = re.sub(r"(data:[\w/+.-]+)[^\"' >]*", r"\1…", a["element"])
+        which = now or f"number {a['nth'] + 1} of its kind on the page"
+        return ", ".join(part for part in (which, tag, c["location"]) if part)
+    if now:
+        return now + before
+    if then:
+        return "words no longer in it" + before
+    if report["kind"] == "html":
+        return "words that are not in the file as written: a script puts them on the page"
+    return "words the desk could not find in the file"
+
+
+def _anchor_lines(report: dict, c: dict) -> list[str]:
+    """What an agent needs to find the spot: the words, or the box."""
+    a = c["anchor"]
+    if a is None:
+        return []
+    shape = anchor_shape(a)
+    if shape == "passage":
+        return [_quoted(a["quote"])]
+    if shape == "element":
+        said = [_quoted(a["text"])] if a["text"] else []
+        return [*said, f"fractions of it: {_span(a, 1, 1, '{:.3f}', note=True)}"]
+    if c["in_file_on_version"] and not c["in_file"]:
+        return []
+    unit = _unit(report["kind"], long=True)
+    a = c["anchor_now"]
+    lines = [f"fractions: {_span(a, 1, 1, '{:.3f}', note=True)}"]
+    if c["page"]:
+        return [f"{unit} on page {c['page']['number']}: {_pixel_span(c['pixels'])} (of {_size(c['page'])})"]
+    size = report["natural_size"]
+    if c["pixels"]:
+        lines.append(f"{unit} on v{report['version']}: {_span(a, size['w'], size['h'], '{:d}')} (of {_size(size)})")
+    else:
+        lines.append(f"pixels: not available — the desk could not read a width and height from this .{report['kind']}")
+    if c["pixels_on_version"]:
+        lines.append(f"{unit} on v{c['version']}: {_pixel_span(c['pixels_on_version'])}")
+    return lines
+
+
+def _in_file(span: dict | None) -> str:
+    """`line 41`, `lines 41–43`, `page 3`; nothing for words that are not in it."""
+    if span is None:
+        return ""
+    if span["first"] == span["last"]:
+        return f"{span['unit']} {span['first']}"
+    return f"{span['unit']}s {span['first']}–{span['last']}"
+
+
+def _quoted(words: str, limit: int = 240) -> str:
+    """The user's selection on one line, cut in the middle when it is long:
+    the two ends are what it takes to find it. `--json` has all of it."""
+    words = " ".join(words.split())
+    if len(words) > limit:
+        words = f"{words[: limit // 2].rstrip()} … {words[-limit // 2 :].lstrip()}"
+    return f"“{words}”"
 
 
 def _span(a: dict, sw, sh, fmt: str, note: bool = False) -> str:
@@ -737,12 +873,6 @@ def _unit(kind: str, long: bool = False) -> str:
     if kind == "pdf":
         return "points" if long else "pt"
     return "pixels" if long else "px"
-
-
-def _no_size(kind: str) -> str:
-    if kind in FRAME_KINDS:
-        return f"a .{kind} sheet is shown in a frame and has no natural size; its comments are on the whole sheet"
-    return f"the desk could not read a width and height from this .{kind}"
 
 
 def _count(n: int, noun: str) -> str:
@@ -872,7 +1002,7 @@ def main(argv=None) -> int:
         nargs="?",
         const=DEFAULT_WAIT_MINUTES,
         default=None,
-        type=float,
+        type=minutes_or_path,
         metavar="MINUTES",
         help=(
             "hold until the user presses the feedback button on a sheet in scope, then report "

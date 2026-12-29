@@ -26,10 +26,23 @@ import time
 import unicodedata
 from pathlib import Path
 
-from desk import render
+from desk import passage, render
+
+#: Every kind of file the desk takes, and what a comment on one can be pinned
+#: to besides the whole sheet. A `box` is a rectangle of a picture with a
+#: natural size. A `passage` is words the user selected. An `element` is one
+#: thing on a page, and a rectangle of that: a page in a frame reflows with
+#: the window, so a rectangle of the page itself would not stay put.
+ANCHORS = {
+    "svg": {"box"},
+    "png": {"box"},
+    "pdf": {"box", "passage"},
+    "html": {"passage", "element"},
+    "md": {"passage", "element"},
+}
 
 #: A file may reach the desk only if its extension is on this list.
-ALLOWED_EXTENSIONS = {".svg", ".png", ".pdf", ".html", ".md"}
+ALLOWED_EXTENSIONS = {f".{kind}" for kind in ANCHORS}
 
 #: Versions retained per sheet. The 21st evicts the oldest — unless a
 #: comment names it (see `_evict`).
@@ -48,15 +61,6 @@ CONTENT_TYPES = {
 #: spell it. No colon, so `origin:path` is unambiguous; nothing a page would
 #: need escaping to show.
 _ORIGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,253}$")
-
-
-#: The kinds a browser shows in an iframe. An iframe eats pointer events and
-#: has no stable natural size, so these take sheet-level comments only.
-FRAME_KINDS = {"html", "md"}
-
-#: The kinds shown as an image, with a natural box a comment can be pinned
-#: on. A PDF is rendered to a PNG on the server for exactly this reason.
-ANCHOR_KINDS = {"svg", "png", "pdf"}
 
 
 class PublishError(ValueError):
@@ -189,6 +193,9 @@ _SVG_ROOT = re.compile(rb"<svg\b([^>]*)>", re.IGNORECASE | re.DOTALL)
 _SVG_ATTR = re.compile(rb"""([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*("([^"]*)"|'([^']*)')""")
 _LENGTH = re.compile(r"^\s*([0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)\s*(px)?\s*$")
 
+#: What is known of a version nobody has asked about yet.
+_UNREAD = object()
+
 #: How much of a file the SVG root tag is looked for in. It is at the top.
 _SVG_HEAD = 256 * 1024
 
@@ -206,8 +213,8 @@ def natural_size(kind: str, data: bytes) -> dict | None:
     the one an agent reading the file will find — so a unit it would have to
     convert is not converted, it is passed over. PDF: the page box in points,
     the PDF's own coordinate system, by the same reasoning; a many-page PDF
-    is its pages stacked. The frame kinds have no natural size: an iframe has
-    nothing stable to measure. None when the size cannot be read.
+    is its pages stacked. Markdown and HTML have none: a page is as long as
+    the window is narrow. None when the size cannot be read.
     """
     try:
         if kind == "png":
@@ -215,7 +222,7 @@ def natural_size(kind: str, data: bytes) -> dict | None:
         if kind == "svg":
             return _svg_size(data)
         if kind == "pdf":
-            return render.pdf_box(data)
+            return render.pdf_box(render.pdf_pages(data))
     except (ValueError, struct.error, IndexError):
         return None
     return None
@@ -247,6 +254,10 @@ def _svg_size(data: bytes) -> dict | None:
     return None
 
 
+#: What makes an SVG move by itself.
+_MOVES = re.compile(rb"<animate|<set\b|@keyframes", re.IGNORECASE)
+
+
 def _px_length(value) -> float | None:
     """A length in CSS pixels, or None if it carries a unit or is missing."""
     if not value:
@@ -266,16 +277,65 @@ def _tidy(number: float):
 # -- comments -------------------------------------------------------------
 
 
-def check_anchor(anchor) -> dict | None:
-    """Return a clean anchor, or raise CommentError.
+#: The most words one comment can be pinned to, in characters. Past this the
+#: user means the sheet.
+MAX_QUOTE = 10_000
+#: The most kept of what only has to be recognised: the words either side of a
+#: passage, an element's opening tag, the first of its text.
+MAX_CONTEXT = 300
 
-    An anchor is a rectangle in fractions `0..1` of the content's natural
-    box; a point is a rectangle of zero size; `None` is the whole sheet.
+
+def anchor_shape(anchor: dict) -> str:
+    """Which of the shapes in `ANCHORS` an anchor is."""
+    return "passage" if "quote" in anchor else "element" if "element" in anchor else "box"
+
+
+def check_anchor(anchor) -> dict | None:
+    """Return a clean anchor, or raise CommentError. `None` is the whole sheet.
+
+    A box is `{x, y, w, h}` in fractions `0..1` of the content's natural box;
+    a point is a rectangle of zero size. A passage is `{quote, before, after}`:
+    the words, and the few either side that tell one occurrence from another.
+    An element is `{element, nth, text, before, after}`, its opening tag, which
+    of the page's elements with that tag name it is, the start of its text and
+    the few words either side of it, with a box in fractions of it.
     """
     if anchor is None:
         return None
     if not isinstance(anchor, dict):
         raise CommentError(f"an anchor is a rectangle {{x, y, w, h}} in fractions 0..1, not {anchor!r}")
+    shape = anchor_shape(anchor)
+    if shape == "passage":
+        quote = _words(anchor, "quote", MAX_QUOTE)
+        if not any(c.isalnum() for c in quote):
+            raise CommentError("a passage needs some words in it")
+        return {
+            "quote": quote,
+            "before": _words(anchor, "before", MAX_CONTEXT),
+            "after": _words(anchor, "after", MAX_CONTEXT),
+        }
+    if shape == "element":
+        element, nth = _words(anchor, "element", MAX_CONTEXT), anchor.get("nth")
+        if not element.startswith("<"):
+            raise CommentError(f"anchor.element must be an opening tag, not {element!r}")
+        if type(nth) is not int or nth < 0:
+            raise CommentError(f"anchor.nth must be a whole number from 0, not {nth!r}")
+        words = {key: _words(anchor, key, MAX_CONTEXT) for key in ("text", "before", "after")}
+        return {"element": element, "nth": nth, **words, **_check_box(anchor)}
+    return _check_box(anchor)
+
+
+def _words(anchor: dict, key: str, limit: int) -> str:
+    value = anchor.get(key, "")
+    if not isinstance(value, str):
+        raise CommentError(f"anchor.{key} must be text, not {value!r}")
+    if len(value) > limit:
+        raise CommentError(f"that is {len(value)} characters: select less, or comment on the whole sheet")
+    # The page can cut an emoji in two, and half of one is nothing to print.
+    return value.encode("utf-16", "surrogatepass").decode("utf-16", "ignore").strip()
+
+
+def _check_box(anchor: dict) -> dict:
     clean = {}
     for key in ("x", "y", "w", "h"):
         value = anchor.get(key)
@@ -327,19 +387,6 @@ def check_author(author) -> str:
     return author
 
 
-def is_open_on(comment: dict, version: int) -> bool:
-    """Whether a comment counts on a viewed version: open, and either made on
-    that version or a question made on it or an earlier one. A question
-    outlives new versions until the user resolves it; a plain comment does
-    not, since the figure it was about has been replaced."""
-    if comment["resolved_at"] is not None:
-        return False
-    if comment.get("kind") == "question":
-        return comment["version"] <= version
-    return comment["version"] == version
-
-
-
 class Store:
     """Owns sheet records, their versions, their content, and tombstones."""
 
@@ -349,7 +396,11 @@ class Store:
         self.index_path = self.root / "sheets.json"
         self.content_root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._sizes: dict[tuple[str, int], dict | None] = {}
+        self._facts: dict[tuple, object] = {}
+        # Held while a version is read. Never waited for by anything holding
+        # the lock above, so that what takes seconds to read, as a dense PDF
+        # does, keeps nobody waiting but whoever asked about it.
+        self._reading = threading.RLock()
         self._sheets: dict[str, dict] = self._load()
 
     # -- persistence ------------------------------------------------------
@@ -463,6 +514,7 @@ class Store:
                     "origin": origin,
                     "kind": kind,
                     "versions": [],
+                    "numbered": 0,
                     "comments": [],
                     "trashed": False,
                     "created_at": time.time(),
@@ -516,7 +568,8 @@ class Store:
                 continue
             stale = self.content_root / sheet["id"] / version["file"]
             stale.unlink(missing_ok=True)
-            self._sizes.pop((sheet["id"], version["n"]), None)
+            for key in [k for k in self._facts if k[:2] == (sheet["id"], version["n"])]:
+                del self._facts[key]
         sheet["versions"] = kept
 
     # -- reading ----------------------------------------------------------
@@ -565,33 +618,120 @@ class Store:
             path = self.content_root / sheet_id / record["file"]
         return path.read_bytes(), CONTENT_TYPES.get(kind, "application/octet-stream")
 
-    def natural_size(self, sheet_id: str, version: int | None = None) -> dict | None:
-        """The natural box of one version's content, or None if it has none
-        or it cannot be read. Cached: the bytes of a version never change."""
-        with self._lock:
-            sheet = self._sheets.get(sheet_id)
-            if sheet is None or not sheet["versions"]:
+    def _fact(self, sheet_id: str, n: int, name, read):
+        """Something read from one version's bytes, by `read(kind, data)`, or
+        None if the version is not retained. Read once: the bytes of a version
+        never change, so neither does anything found in them."""
+        key = (sheet_id, n, name)
+
+        def known():
+            with self._lock:
+                return self._facts.get(key, _UNREAD), self._record_of(sheet_id, n)
+
+        fact, record = known()
+        if fact is not _UNREAD or record is None:
+            return fact if record else None
+        with self._reading:
+            fact, record = known()  # it may have been read while this waited
+            if fact is not _UNREAD or record is None:
+                return fact if record else None
+            try:
+                data = (self.content_root / sheet_id / record["file"]).read_bytes()
+            except OSError:
                 return None
-            if version is None:
-                record = sheet["versions"][-1]
-            else:
-                match = [v for v in sheet["versions"] if v["n"] == version]
-                if not match:
-                    return None
-                record = match[0]
-            key = (sheet_id, record["n"])
-            if key in self._sizes:
-                return dict(self._sizes[key]) if self._sizes[key] else None
-            if Path(record["file"]).suffix.lstrip(".") not in ANCHOR_KINDS:
-                size = None
-            else:
-                try:
-                    data = (self.content_root / sheet_id / record["file"]).read_bytes()
-                except OSError:
-                    return None
-                size = natural_size(Path(record["file"]).suffix.lstrip("."), data)
-            self._sizes[key] = size
-            return dict(size) if size else None
+            fact = read(Path(record["file"]).suffix.lstrip("."), data)
+            with self._lock:
+                if self._record_of(sheet_id, n):
+                    self._facts[key] = fact
+            return fact
+
+    def _record_of(self, sheet_id: str, n: int) -> dict | None:
+        """One retained version's record."""
+        sheet = self._sheets.get(sheet_id)
+        return next((v for v in sheet["versions"] if v["n"] == n), None) if sheet else None
+
+    def natural_size(self, sheet_id: str, n: int) -> dict | None:
+        """The natural box of one version's content, or None if it has none
+        or it cannot be read."""
+        return self._fact(sheet_id, n, "size", natural_size)
+
+    def pages(self, sheet_id: str, n: int) -> list[dict] | None:
+        """The size of each page of a PDF, or None for anything else."""
+        def read(kind, data):
+            try:
+                return render.pdf_pages(data) if kind == "pdf" else None
+            except render.PdfUnreadable:
+                return None
+        return self._fact(sheet_id, n, "pages", read)
+
+    def moves(self, sheet_id: str, n: int) -> bool:
+        """Whether one version is an SVG or a PNG that is animated."""
+
+        def read(kind: str, data: bytes) -> bool:
+            if kind == "png":  # it says so ahead of its pixels
+                return b"acTL" in data[: data.find(b"IDAT")]
+            return kind == "svg" and bool(_MOVES.search(data))
+
+        return bool(self._fact(sheet_id, n, "moves", read))
+
+    def in_file(self, sheet_id: str, n: int, anchor: dict | None, made_on: int) -> dict | None:
+        """The lines, or pages, of one version that an anchor made on another
+        falls on. None when it names none: a picture has no lines, and words
+        that are gone are nowhere, though the same ones be somewhere else."""
+        shape = anchor and anchor_shape(anchor)
+        if shape == "box":
+            pages = self.pages(sheet_id, n)
+            return pages and passage.on_pages(pages, anchor)
+        if shape is None or shape == "passage" and not self._is_in(sheet_id, n, anchor, made_on):
+            return None
+        key = json.dumps(anchor, sort_keys=True)
+        return self._fact(
+            sheet_id, n, key, lambda kind, data: passage.in_file(kind, data, self._letters(sheet_id, n), anchor)
+        )
+
+    def _letters(self, sheet_id: str, n: int) -> tuple | None:
+        """One version as passages are looked for in it."""
+        return self._fact(sheet_id, n, "letters", passage.read)
+
+    def open_on(self, sheet: dict, comment: dict) -> list[int]:
+        """The retained versions a comment counts on, which is none once it is
+        resolved.
+
+        A question counts on the version it was asked on and every later one.
+        A plain comment is about its own version, because a new version of a
+        figure is a new figure. A new version of a document is the same
+        document with a line changed, so a comment on words, or on a thing on
+        a page, goes on counting for as long as that is there to be about.
+        What the file never had in it, because a script put it on the page,
+        cannot be seen to go, and is the user's to resolve."""
+        if comment["resolved_at"] is not None:
+            return []
+        made_on, anchor = comment["version"], comment["anchor"]
+        later = [v["n"] for v in sheet["versions"] if v["n"] > made_on]
+        if comment["kind"] != "question":
+            if anchor is None or anchor_shape(anchor) == "box":
+                later = []
+            elif self._is_in(sheet["id"], made_on, anchor, made_on):
+                gone = (i for i, n in enumerate(later) if not self._is_in(sheet["id"], n, anchor, made_on))
+                later = later[: next(gone, None)]
+        return [v["n"] for v in sheet["versions"] if v["n"] == made_on] + later
+
+    def _is_in(self, sheet_id: str, n: int, anchor: dict, made_on: int) -> bool:
+        def read(kind, data):
+            return passage.is_in(data, self._letters(sheet_id, n), self._letters(sheet_id, made_on), anchor)
+
+        return bool(self._fact(sheet_id, n, ("is in", json.dumps(anchor, sort_keys=True), made_on), read))
+
+    def moved(self, sheet: dict, comment: dict) -> dict[int, dict | None]:
+        """Where a box on a PDF is on the versions it counts on whose pages are
+        not the ones it was drawn on: a fraction of a stack of ten pages is
+        somewhere else on a stack of eleven. None where its page is gone."""
+        anchor = comment["anchor"]
+        was = self.pages(sheet["id"], comment["version"])
+        if anchor is None or anchor_shape(anchor) != "box" or not was:
+            return {}
+        stacks = {n: self.pages(sheet["id"], n) for n in self.open_on(sheet, comment)}
+        return {n: passage.same_place(anchor, was, now) for n, now in stacks.items() if now and now != was}
 
     # -- comments ---------------------------------------------------------
 
@@ -623,18 +763,21 @@ class Store:
             sheet = self._live(sheet_id)
             viewed = self._viewed_version(sheet, version)
             file_kind = Path(viewed["file"]).suffix.lstrip(".")
-            if anchor is not None and file_kind not in ANCHOR_KINDS:
+            if anchor is not None and anchor_shape(anchor) not in ANCHORS[file_kind]:
                 raise CommentError(
-                    f"a .{file_kind} sheet takes sheet-level comments only "
-                    f"(no anchor): it is shown in an iframe, which has no stable natural size"
+                    f"a comment on a .{file_kind} sheet can be pinned to the whole sheet or to "
+                    f"{' or '.join(sorted(ANCHORS[file_kind]))}, not to a {anchor_shape(anchor)}"
                 )
             taken = {c["id"] for c in sheet["comments"]}
             cid = secrets.token_hex(4)
             while cid in taken:
                 cid = secrets.token_hex(4)
+            # Never one there has been: an agent may be about to answer it.
+            sheet["numbered"] += 1
             sheet["comments"].append(
                 {
                     "id": cid,
+                    "number": sheet["numbered"],
                     "kind": kind,
                     "version": viewed["n"],
                     "anchor": anchor,
@@ -766,6 +909,12 @@ def _readable_sheet(record) -> dict | None:
         c for c in (_readable_comment(c) for c in (comments if isinstance(comments, list) else []))
         if c is not None
     ]
+    # One from before numbers were kept has the one it was shown with: its place.
+    last = 0
+    for comment in record["comments"]:
+        last = comment["number"] = max(comment["number"], last + 1)
+    numbered = record.get("numbered")
+    record["numbered"] = max(last, numbered if type(numbered) is int else 0)
     record["trashed"] = bool(record.get("trashed"))
     origin = record.get("origin")
     record["origin"] = origin if isinstance(origin, str) and _ORIGIN.match(origin) else None
@@ -808,8 +957,10 @@ def _readable_comment(record) -> dict | None:
     if kind not in ("comment", "question"):
         kind = "comment"
     replies = record.get("replies")
+    number = record.get("number")
     return {
         "id": record["id"],
+        "number": number if type(number) is int else 0,
         "kind": kind,
         "version": version,
         "anchor": anchor,
