@@ -464,6 +464,51 @@ def test_a_watched_file_rewritten_with_identical_bytes_makes_no_new_version(desk
     assert sheet["version"] == 1
 
 
+def test_a_watched_file_left_empty_while_it_is_rewritten_makes_no_version(desk, figures):
+    """A PDF tool empties the file, then takes seconds to fill it: far longer
+    than any debounce. The sheet keeps the picture it had until there is one."""
+    import time
+
+    fig = figures / "fit.svg"
+    fig.write_text(SVG.format(color="red"))
+    sheet = desk.publish(fig).json()["sheet"]
+
+    fig.write_bytes(b"")
+    time.sleep(0.9)
+    assert desk.sheet_for(fig)["version"] == 1
+    assert desk.get(sheet["content_url"]).text == SVG.format(color="red")
+
+    fig.write_text(SVG.format(color="blue"))
+    desk.await_condition(lambda s: desk.sheet_for(fig)["version"] > 1, what="the finished file")
+    assert desk.sheet_for(fig)["version"] == 2
+    assert desk.get(f"/api/content/main/{sheet['id']}/2").text == SVG.format(color="blue")
+
+
+def test_an_empty_file_is_refused_whether_published_or_sent(desk, figures):
+    fig = figures / "fit.svg"
+    fig.write_bytes(b"")
+
+    for refused in (desk.publish(fig), desk.send("cluster", "/scratch/fit.svg", b"")):
+        assert refused.status == 400
+        assert "empty" in refused.json()["error"]
+    assert desk.sheets() == []
+
+
+def test_publishing_a_file_that_has_gone_empty_leaves_its_sheet_as_it_was(desk, figures):
+    fig = figures / "fit.svg"
+    fig.write_text(SVG.format(color="red"))
+    sheet = desk.publish(fig).json()["sheet"]
+    desk.post("/api/trash", {"sheet_id": sheet["id"]})
+
+    fig.write_bytes(b"")
+    assert desk.publish(fig).status == 400
+
+    assert desk.sheet_for(fig) is None, "a refused publish must not take the sheet out of the trash"
+    restored = desk.post("/api/restore", {"sheet_id": sheet["id"]})
+    assert restored.status == 200
+    assert desk.sheet_for(fig)["version"] == 1
+
+
 # --- 10: trash, tombstones, restore ---------------------------------------
 
 
@@ -2559,14 +2604,15 @@ def test_a_comment_on_words_counts_for_as_long_as_the_words_are_there(desk, figu
 
 
 def test_a_comment_is_not_met_by_a_version_nobody_could_read(desk, figures):
-    # A script that takes its time leaves a file half written for a while, and
-    # the desk can take that for a version.
+    # A script that takes its time leaves a file cut off for a while, or full of
+    # bytes that are not text yet, and the desk can take that for a version.
     notes, fig = figures / "notes.md", figures / "paper.pdf"
-    for path, whole in ((notes, b"alpha one\n"), (fig, paper(["alpha one"]))):
+    drawn = paper(["alpha one"])
+    for path, whole, partial in ((notes, b"alpha one\n", b"\xff\xfe\x00"), (fig, drawn, drawn[:60])):
         path.write_bytes(whole)
         sid = desk.publish(path).json()["sheet"]["id"]
         _comment(desk, "add", sheet_id=sid, anchor=_passage("alpha one"), text="rename")
-        for data in (b"", whole):
+        for data in (partial, whole):
             path.write_bytes(data)
             sheet = desk.publish(path).json()["sheet"]
         [comment] = sheet["comments"]

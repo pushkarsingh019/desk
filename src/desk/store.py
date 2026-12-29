@@ -445,7 +445,8 @@ class Store:
 
     def ingest_change(self, source_path: str | Path) -> dict | None:
         """A watched file changed on disk. Appends a version unless the bytes
-        are unchanged, and never resurrects a tombstoned sheet."""
+        are unchanged or there are none, and never resurrects a tombstoned
+        sheet."""
         try:
             return self._ingest(source_path, explicit=False)
         except PublishError:
@@ -501,7 +502,14 @@ class Store:
     def _record(
         self, source_path: str, origin: str | None, kind: str, data: bytes, *, explicit: bool
     ) -> dict | None:
-        """Append a version to the sheet these bytes belong to, creating it if new."""
+        """Append a version to the sheet these bytes belong to, creating it if new.
+
+        An empty file is never a version. It is what a tool leaves while it
+        rewrites one, for as long as the figure takes to draw, which can be
+        far longer than the watcher's debounce.
+        """
+        if not data:
+            raise PublishError(f"{_short(source_path)}: the file is empty")
         sid = sheet_id_for(source_path, origin)
         digest = hashlib.sha256(data).hexdigest()
 

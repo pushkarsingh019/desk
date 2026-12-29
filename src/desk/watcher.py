@@ -5,7 +5,8 @@ the set of watched paths is exactly the set of live sheets' source paths, which
 the store hands over on every poll. A file that has never been published cannot
 be picked up, no matter where it is written.
 
-Changes are debounced, so a half-written `savefig` is never ingested mid-write.
+Changes are debounced, so a burst of writes from one `savefig` is one change. A
+file left empty for longer than that is the store's to turn away.
 """
 
 from __future__ import annotations

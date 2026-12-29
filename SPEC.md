@@ -135,7 +135,9 @@ dropped: it existed only for iPad Safari, mobile is out of scope, and the
 - *Layout* — owns desk state: position, size, z-order, pile membership, inbox
   membership, home viewport. Pure state transitions, persisted as JSON.
 - *Watcher* — watches source paths that have been published at least once,
-  debounced ~300ms so a half-written `savefig` is never ingested mid-write.
+  debounced ~300ms so a `savefig` is ingested once it has stopped writing. Some
+  tools empty a file and take seconds to fill it, so an empty file is never a
+  version: the watcher waits for the next change, and a publish is refused.
 - *HTTP API* — publish endpoint, desk state read/write, static assets, SSE stream.
 - *Frontend* — canvas rendering and direct manipulation.
 - */desk skill* — user-invoked Claude Code skill that resolves the target file
@@ -492,6 +494,7 @@ without a single unit test below it. Behaviors to cover:
 - Publishing a known path creates version 2 and leaves position and size untouched.
 - Modifying a watched file on disk produces a new version and an SSE event.
 - A rapid burst of writes to one file debounces into a single version.
+- An empty file never becomes a version, however long it stays empty.
 - Publishing copies the file: deleting the source afterwards leaves the sheet intact.
 - Trashing tombstones: a subsequent file change does NOT resurrect the sheet.
 - An explicit publish of a tombstoned path restores it.
