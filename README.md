@@ -66,29 +66,39 @@ click a point) on the spot; type a few words; `Enter`. In a document, select
 the words first, then press `c`. Then type `/desk
 feedback` and the agent reads your comments back with where each one is,
 fixes the plotting code or the document, and the sheet
-starts a new version. Select the earlier version to review and **resolve**
+updates in place. Select the earlier version to review and **resolve**
 its comments — the agent cannot write, resolve, or remove them. A desk holds many figures,
 so bare `/desk feedback` covers the ones made from the directory the agent is
 working in, newest first; `--all` is the whole desk. The same thing from a
 shell is `desk feedback [path] [--all] [--json]`.
 
+**An agent at work.** While an agent is changing a sheet, a pencil writes on
+its margin, and you cannot comment on it: you would be commenting on something
+half done. When the agent says it is done the pencil goes, the sheet flashes a
+ring, and it is yours. If an agent forgets, the pencil goes by itself five
+minutes after its last save (fifteen, if it read your comments and has saved
+nothing), or at once when you click it in the bar of the enlarged sheet.
+
 **Questions.** Start a comment with `#question` when you want an answer
 rather than a change: "is this the raw trace or filtered?". A question
-stays on the sheet through every new version until you resolve it, its pin
+stays on the sheet through every change until you resolve it, its pin
 is a ring with a `?`, and the agent answers it in a thread under the pin
 instead of touching the code. You can follow up in the same thread from the
 pin's popover, and resolve it when you are done. That thread is the one
 place the agent writes on the desk.
 
-**Versions.** A comment on a rectangle or a whole sheet shows on the version it
-was made on. A comment on words, or on a thing on a page, also shows on later
-versions until those words or that thing are changed, so an agent can fix a
-document one comment at a time. An open question shows on every version from the
-one it was asked on. In fullscreen, use the version selector to revisit older
-versions and their comments. On a figure or a PDF, **start new version** copies
-what is there into a fresh version, and leaves the comments on rectangles where
-they are, without resolving or deleting them. Agent feedback covers what is open
-on the latest version.
+**Versions.** Versions are yours. An agent can save a figure thirty times and it is
+still v1; the number moves on only after you have commented on what you see,
+resolved or replied on it, or pressed **keep**. In fullscreen, the version
+selector lists your versions, newest first, and under them the agent's saves by
+the time they were made, the last 20 of them.
+
+A comment stays on the sheet until an agent has read it, however often the file
+is saved before that. After that, a comment on a rectangle or a whole sheet
+stays behind on the version it was made on, and a comment on words, or on a
+thing on a page, stays until those words or that thing are changed, so an agent
+can fix a document one comment at a time. An open question stays until you
+resolve it.
 
 **Export.** Resolved comments stay on the sheet, and the version each was
 made on and resolved on stays in the store. `desk export [path] [--all]

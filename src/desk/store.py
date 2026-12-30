@@ -1,7 +1,12 @@
 """The store — the desk's own copy of every published file.
 
-Publishing copies the file in and appends a version; it never references the
-source in place, so deleting or clobbering the source cannot damage a sheet.
+Publishing copies the file in as a save; it never references the source in
+place, so deleting or clobbering the source cannot damage a sheet. A save the
+user marks, by commenting on it, say, is a version: `sheet["marked"]` lists
+those saves in the order they were marked, and a version's number is its place
+in that list. Everything here knows a save by its own number, `n`. On disk a
+save's record is under "versions" and a comment names one as its "version",
+as they did when every save was a version; the API says `save`.
 
 Sheet identity is the absolute source path, on the machine the file lives on.
 Same path means same sheet, forever. A sheet sent from another machine carries
@@ -9,7 +14,7 @@ an origin, and its identity is the origin plus its path there. This one rule
 is what makes update-in-place the default.
 
 A sheet also carries the user's comments: records on the sheet, not layout,
-so they ride with it through new versions, the trash, and a restart.
+so they ride with it through new saves, the trash, and a restart.
 """
 
 from __future__ import annotations
@@ -44,9 +49,16 @@ ANCHORS = {
 #: A file may reach the desk only if its extension is on this list.
 ALLOWED_EXTENSIONS = {f".{kind}" for kind in ANCHORS}
 
-#: Versions retained per sheet. The 21st evicts the oldest — unless a
-#: comment names it (see `_evict`).
-MAX_VERSIONS = 20
+#: Saves retained per sheet. The 21st evicts the oldest — unless a comment
+#: names it, or the user kept it (see `_evict`).
+MAX_SAVES = 20
+
+#: How long after its last save a sheet is still taken to be worked on, in
+#: seconds, when no agent says that it is done.
+WORKING_FOR = 300.0
+#: How many times as long an agent that has read the comments has to make its
+#: first save.
+READING = 3
 
 CONTENT_TYPES = {
     "svg": "image/svg+xml",
@@ -390,8 +402,9 @@ def check_author(author) -> str:
 class Store:
     """Owns sheet records, their versions, their content, and tombstones."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, working_for: float = WORKING_FOR):
         self.root = Path(root)
+        self._working_for = working_for
         self.content_root = self.root / "content"
         self.index_path = self.root / "sheets.json"
         self.content_root.mkdir(parents=True, exist_ok=True)
@@ -436,17 +449,17 @@ class Store:
     # -- publishing -------------------------------------------------------
 
     def publish(self, source_path: str | Path) -> dict:
-        """Hand a file to the desk. Always appends a version; clears a tombstone.
+        """Hand a file to the desk. Clears a tombstone.
 
-        Known source path -> new version on the existing sheet.
-        Unknown source path -> new sheet.
+        Known source path -> new save on the existing sheet, unless the bytes
+        are the ones it has. Unknown source path -> new sheet.
         """
         return self._ingest(source_path, explicit=True)
 
     def ingest_change(self, source_path: str | Path) -> dict | None:
-        """A watched file changed on disk. Appends a version unless the bytes
-        are unchanged or there are none, and never resurrects a tombstoned
-        sheet."""
+        """A watched file changed on disk. Appends a save unless the bytes are
+        unchanged or there are none, and never resurrects a tombstoned sheet.
+        Somebody is at work on it, so it is not ready for the user yet."""
         try:
             return self._ingest(source_path, explicit=False)
         except PublishError:
@@ -494,17 +507,18 @@ class Store:
             raise PublishError(f"{path}: no such file")
         try:
             data = path.read_bytes()
+            written = path.stat().st_mtime
         except OSError as exc:
             raise PublishError(f"{path}: cannot read ({exc.strerror})") from exc
 
-        return self._record(str(path), None, kind, data, explicit=explicit)
+        return self._record(str(path), None, kind, data, explicit=explicit, written=written)
 
     def _record(
-        self, source_path: str, origin: str | None, kind: str, data: bytes, *, explicit: bool
+        self, source_path: str, origin: str | None, kind: str, data: bytes, *, explicit: bool, written: float = 0.0
     ) -> dict | None:
-        """Append a version to the sheet these bytes belong to, creating it if new.
+        """Append a save to the sheet these bytes belong to, creating it if new.
 
-        An empty file is never a version. It is what a tool leaves while it
+        An empty file is never a save. It is what a tool leaves while it
         rewrites one, for as long as the figure takes to draw, which can be
         far longer than the watcher's debounce.
         """
@@ -522,6 +536,8 @@ class Store:
                     "origin": origin,
                     "kind": kind,
                     "versions": [],
+                    "marked": [],
+                    "working": None,
                     "numbered": 0,
                     "comments": [],
                     "trashed": False,
@@ -535,8 +551,14 @@ class Store:
                         # Tombstoned: a file change must never resurrect a sheet.
                         return None
                     sheet["trashed"] = False
-                if not explicit and sheet["versions"] and sheet["versions"][-1].get("sha256") == digest:
-                    return None
+                if sheet["versions"][-1].get("sha256") == digest:
+                    if not explicit:
+                        return None
+                    # Handed over as it stands: nothing new to look at.
+                    sheet["working"] = None
+                    sheet["updated_at"] = time.time()
+                    self._save()
+                    return dict(sheet)
 
             sheet["kind"] = kind
             n = (sheet["versions"][-1]["n"] + 1) if sheet["versions"] else 1
@@ -554,24 +576,40 @@ class Store:
                 }
             )
             self._evict(sheet)
+            # Its owner is at work on it, unless this is it being handed over,
+            # or was written long ago and only seen now: the desk was down, or
+            # the sheet was in the trash.
+            if explicit:
+                sheet["working"] = None
+            elif time.time() - written < self._working_for:
+                sheet["working"] = {"why": "saved", "at": min(written, time.time())}
             sheet["updated_at"] = time.time()
             self._save()
             return dict(sheet)
 
-    def _evict(self, sheet: dict) -> None:
-        """Keep the last MAX_VERSIONS versions, and any older one a comment
-        names: the version it was made on, or the one it was resolved on.
+    @staticmethod
+    def held(sheet: dict) -> set[int]:
+        """The saves kept past the cap: the ones the user pressed keep on, and
+        the ones a comment names, by being made or resolved or followed up on
+        them."""
+        held = {v["n"] for v in sheet["versions"] if v.get("kept")}
+        for comment in sheet["comments"]:
+            held |= {comment["version"], comment["resolved_version"]}
+            held |= {reply["version"] for reply in comment["replies"] if reply["author"] == "user"}
+        return held - {None}
 
-        The cap exists to bound disk, and a commented version is bounded by
-        the user's hand, so the cap holds in spirit. What it buys is that the
+    def _evict(self, sheet: dict) -> None:
+        """Keep the last MAX_SAVES saves, and any older one that is held.
+
+        The cap exists to bound disk, and a held save is bounded by the
+        user's hand, so the cap holds in spirit. What it buys is that the
         picture a comment was made about, and the picture it was resolved
-        on, are still there to export however many versions came after."""
-        named = {c["version"] for c in sheet["comments"]}
-        named |= {c["resolved_version"] for c in sheet["comments"] if c.get("resolved_version")}
-        keep_from = max(0, len(sheet["versions"]) - MAX_VERSIONS)
+        on, are still there to export however many saves came after."""
+        held = self.held(sheet)
+        keep_from = max(0, len(sheet["versions"]) - MAX_SAVES)
         kept = []
         for i, version in enumerate(sheet["versions"]):
-            if i >= keep_from or version["n"] in named:
+            if i >= keep_from or version["n"] in held:
                 kept.append(version)
                 continue
             stale = self.content_root / sheet["id"] / version["file"]
@@ -579,6 +617,78 @@ class Store:
             for key in [k for k in self._facts if k[:2] == (sheet["id"], version["n"])]:
                 del self._facts[key]
         sheet["versions"] = kept
+
+    # -- versions and work ------------------------------------------------
+
+    @staticmethod
+    def _mark(sheet: dict, n: int) -> None:
+        """The user has said something of this save, so it is a version."""
+        if n not in sheet["marked"]:
+            sheet["marked"].append(n)
+
+    @staticmethod
+    def number_of(sheet: dict, n: int) -> int:
+        """The number of the version a save is, or that it was on the way to."""
+        marked = sheet["marked"]
+        if n not in marked:
+            later = [m for m in marked if m > n]
+            if not later:
+                return len(marked) + 1
+            n = min(later)
+        return marked.index(n) + 1
+
+    def keep(self, sheet_id: str, save) -> dict:
+        """Make a version of a save because the user said to, and keep it."""
+        with self._lock:
+            sheet = self._live(sheet_id)
+            viewed = self._viewed(sheet, save)
+            viewed["kept"] = True
+            self._mark(sheet, viewed["n"])
+            self._save()
+            return dict(sheet)
+
+    def working(self, sheet: dict) -> dict | None:
+        """Whether an agent is at work on a sheet, as far as can be told: why
+        it is thought so, and for how long it has been and will be. It is over
+        when an agent says so, or by itself, since an agent may forget to or
+        be stopped."""
+        work = sheet["working"]
+        if work is None:
+            return None
+        lasts = self._working_for * (READING if work["why"] == "feedback" else 1)
+        so_far = max(0.0, time.time() - work["at"])
+        if so_far >= lasts:
+            return None
+        return {"why": work["why"], "count": work.get("count", 0), "for": so_far, "left": lasts - so_far}
+
+    def done(self, sheet_id) -> dict:
+        """Nobody is at work on this sheet any more."""
+        with self._lock:
+            sheet = self._live(sheet_id)
+            sheet["working"] = None
+            self._save()
+            return dict(sheet)
+
+    def give(self, sheet_id: str, comment_ids) -> dict:
+        """An agent has read these comments. Until
+        then no save can have been an answer to one, so it stays open on them
+        all; and from then somebody is at work on the sheet, unless it was
+        sent here and the work is elsewhere."""
+        with self._lock:
+            sheet = self._live(sheet_id)
+            if not isinstance(comment_ids, list):
+                raise CommentError("comment_ids must be a list of comment ids")
+            read = [
+                c for c in sheet["comments"]
+                if c["id"] in comment_ids and c["given_version"] is None and c["resolved_at"] is None
+            ]
+            for comment in read:
+                comment["given_version"] = sheet["versions"][-1]["n"]
+            if read:
+                if sheet["origin"] is None:
+                    sheet["working"] = {"why": "feedback", "count": len(read), "at": time.time()}
+                self._save()
+            return dict(sheet)
 
     # -- reading ----------------------------------------------------------
 
@@ -702,26 +812,29 @@ class Store:
         return self._fact(sheet_id, n, "letters", passage.read)
 
     def open_on(self, sheet: dict, comment: dict) -> list[int]:
-        """The retained versions a comment counts on, which is none once it is
+        """The retained saves a comment counts on, which is none once it is
         resolved.
 
-        A question counts on the version it was asked on and every later one.
-        A plain comment is about its own version, because a new version of a
-        figure is a new figure. A new version of a document is the same
-        document with a line changed, so a comment on words, or on a thing on
-        a page, goes on counting for as long as that is there to be about.
+        A question counts on the save it was asked on and every later one, and
+        so does any comment until an agent has read it: a save made before
+        then is no answer to it. After that a plain comment on a figure is
+        met by the next save, because a figure drawn again is a new figure. A
+        document saved again is the same document with a line changed, so a
+        comment on words, or on a thing on a page, goes on counting for as
+        long as that is there to be about.
         What the file never had in it, because a script put it on the page,
         cannot be seen to go, and is the user's to resolve."""
         if comment["resolved_at"] is not None:
             return []
-        made_on, anchor = comment["version"], comment["anchor"]
+        made_on, anchor, given = comment["version"], comment["anchor"], comment["given_version"]
         later = [v["n"] for v in sheet["versions"] if v["n"] > made_on]
-        if comment["kind"] != "question":
+        if comment["kind"] != "question" and given is not None:
+            unmet = [n for n in later if n <= given]
             if anchor is None or anchor_shape(anchor) == "box":
-                later = []
+                later = unmet
             elif self._is_in(sheet["id"], made_on, anchor, made_on):
                 gone = (i for i, n in enumerate(later) if not self._is_in(sheet["id"], n, anchor, made_on))
-                later = later[: next(gone, None)]
+                later = later[: max(len(unmet), next(gone, len(later)))]
         return [v["n"] for v in sheet["versions"] if v["n"] == made_on] + later
 
     def _is_in(self, sheet_id: str, n: int, anchor: dict, made_on: int) -> bool:
@@ -743,33 +856,27 @@ class Store:
 
     # -- comments ---------------------------------------------------------
 
-    def start_version(self, sheet_id: str, version) -> dict:
-        """Start fresh from the stored latest figure, without changing comments."""
-        with self._lock:
-            sheet = self._live(sheet_id)
-            latest = sheet["versions"][-1]
-            if type(version) is not int or version != latest["n"]:
-                raise CommentError("the sheet changed; refresh before starting a new version")
-            data = (self.content_root / sheet_id / latest["file"]).read_bytes()
-            return self._record(sheet["source_path"], sheet.get("origin"), sheet["kind"], data, explicit=True)
-
-    def _viewed_version(self, sheet: dict, version):
-        if version is None:
+    def _viewed(self, sheet: dict, save) -> dict:
+        """The record of the save that was on screen, or of the latest."""
+        if save is None:
             return sheet["versions"][-1]
-        if type(version) is not int:
-            raise CommentError("version must be a retained version number")
+        if type(save) is not int:
+            raise CommentError("save must be the number of a retained save")
         for record in sheet["versions"]:
-            if record["n"] == version:
+            if record["n"] == save:
                 return record
-        raise CommentError("that version is no longer retained")
+        raise CommentError("that save is no longer retained")
 
-    def add_comment(self, sheet_id: str, anchor, text, version=None) -> dict:
-        """Pin a comment on the viewed version (latest for legacy clients)."""
+    def add_comment(self, sheet_id: str, anchor, text, save=None) -> dict:
+        """Pin a comment on the save on screen, which makes a version of it.
+
+        Not refused while an agent is at work. The page starts none then, and
+        one the user was already writing when the work began has to be kept."""
         kind, text = check_comment(text)
         anchor = check_anchor(anchor)
         with self._lock:
             sheet = self._live(sheet_id)
-            viewed = self._viewed_version(sheet, version)
+            viewed = self._viewed(sheet, save)
             file_kind = Path(viewed["file"]).suffix.lstrip(".")
             if anchor is not None and anchor_shape(anchor) not in ANCHORS[file_kind]:
                 raise CommentError(
@@ -793,14 +900,16 @@ class Store:
                     "created_at": time.time(),
                     "resolved_at": None,
                     "resolved_version": None,
+                    "given_version": None,
                     "replies": [],
                 }
             )
+            self._mark(sheet, viewed["n"])
             sheet["updated_at"] = time.time()
             self._save()
             return dict(sheet)
 
-    def reply_to_comment(self, sheet_id: str, comment_id, author, text, version=None) -> dict:
+    def reply_to_comment(self, sheet_id: str, comment_id, author, text, save=None) -> dict:
         """Add to a question's thread. Only an open question has one: this is
         the one place an agent writes on the desk, and it is answering."""
         author = check_author(author)
@@ -808,7 +917,7 @@ class Store:
         with self._lock:
             sheet = self._live(sheet_id)
             comment = self._comment(sheet, comment_id)
-            viewed = self._viewed_version(sheet, version)
+            viewed = self._viewed(sheet, save)
             if comment.get("kind") != "question":
                 raise CommentError(f"comment {comment_id!r} is not a question; only a question has a thread")
             if comment["resolved_at"] is not None:
@@ -816,19 +925,23 @@ class Store:
             comment["replies"].append(
                 {"author": author, "text": text, "version": viewed["n"], "created_at": time.time()}
             )
+            if author == "user":
+                self._mark(sheet, viewed["n"])
+                comment["given_version"] = None  # there is more of it to read
             sheet["updated_at"] = time.time()
             self._save()
             return dict(sheet)
 
-    def resolve_comment(self, sheet_id: str, comment_id, version=None) -> dict:
+    def resolve_comment(self, sheet_id: str, comment_id, save=None) -> dict:
         with self._lock:
             sheet = self._live(sheet_id)
             comment = self._comment(sheet, comment_id)
-            viewed = self._viewed_version(sheet, version)
+            viewed = self._viewed(sheet, save)
             if comment["resolved_at"] is None:
                 comment["resolved_at"] = time.time()
                 # What the user was looking at when they said it was met.
                 comment["resolved_version"] = viewed["n"]
+                self._mark(sheet, viewed["n"])
                 sheet["updated_at"] = time.time()
                 self._save()
             return dict(sheet)
@@ -838,7 +951,7 @@ class Store:
             sheet = self._live(sheet_id)
             comment = self._comment(sheet, comment_id)
             sheet["comments"].remove(comment)
-            # A version only this comment named is no longer held past the cap.
+            # A save only this comment named is no longer held past the cap.
             self._evict(sheet)
             sheet["updated_at"] = time.time()
             self._save()
@@ -912,11 +1025,24 @@ def _readable_sheet(record) -> dict | None:
     # survives a round trip through a version of the desk that predates it.
     record = dict(record)
     record["versions"] = versions
+    # From when every save was a version, whose number was the save's.
+    marked = record.get("marked")
+    if not isinstance(marked, list) or not all(type(n) is int for n in marked):
+        marked = range(1, versions[-1]["n"] + 1)
+    record["marked"] = list(dict.fromkeys(marked))
+    work = record.get("working")
+    ok = isinstance(work, dict) and work.get("why") in ("saved", "feedback") and type(work.get("at")) is float
+    record["working"] = work if ok else None
     comments = record.get("comments")
     record["comments"] = [
         c for c in (_readable_comment(c) for c in (comments if isinstance(comments, list) else []))
         if c is not None
     ]
+    # What the user spoke on is a version, also when an older desk, which does
+    # not say so, is where they spoke.
+    said = {n for c in record["comments"] for n in (c["version"], c["resolved_version"])}
+    said |= {r["version"] for c in record["comments"] for r in c["replies"] if r["author"] == "user"}
+    record["marked"] += sorted(said - {None, *record["marked"]})
     # One from before numbers were kept has the one it was shown with: its place.
     last = 0
     for comment in record["comments"]:
@@ -960,6 +1086,11 @@ def _readable_comment(record) -> dict | None:
     on = record.get("resolved_version")
     if isinstance(on, bool) or not isinstance(on, int) or on < 1 or resolved is None:
         on = None
+    # From before the desk was told when an agent read one: it went with its
+    # own version, read or not.
+    given = record.get("given_version", version)
+    if given is not None and type(given) is not int:
+        given = version
     # A comment from before there were questions is a plain comment.
     kind = record.get("kind")
     if kind not in ("comment", "question"):
@@ -976,6 +1107,7 @@ def _readable_comment(record) -> dict | None:
         "created_at": float(created) if ok else 0.0,
         "resolved_at": float(resolved) if resolved is not None else None,
         "resolved_version": on,
+        "given_version": given,
         # Only a question has a thread; a damaged reply is dropped alone.
         "replies": [
             r for r in (_readable_reply(r) for r in (replies if isinstance(replies, list) else []))

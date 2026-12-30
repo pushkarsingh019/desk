@@ -40,8 +40,9 @@ around, resize them, pile them at the edge, throw them away. Nothing moves
 unless I move it.
 
 When the agent re-runs the script that made a figure, that sheet updates **in
-place** — same position, same size, no scroll jump, no reflow — with a brief
-highlight ring so I know it happened. I can keep my eyes fixed on it while the
+place** — same position, same size, no scroll jump, no reflow. A pencil
+writes on its margin while the agent is at it, and a brief highlight ring tells
+me it is ready. I can keep my eyes fixed on it while the
 agent iterates.
 
 ## User Stories
@@ -74,7 +75,7 @@ agent iterates.
 25. As a scientist, I want re-presenting the same file path to update the existing sheet rather than create a second one, so that the desk doesn't fill with near-identical copies.
 26. As a scientist, I want a sheet to update automatically when its source file changes on disk, so that re-running a plotting script requires no second command.
 27. As a scientist, I want an updating sheet to keep its exact position and size, so that I can stare at one spot while the agent iterates.
-28. As a scientist, I want a brief highlight ring when a sheet updates, so that I notice the change without being interrupted by it.
+28. As a scientist, I want a brief highlight ring when a sheet is ready to look at, so that I notice the change without being interrupted by it.
 29. As a scientist, I want updates to never steal focus, scroll the page, or reflow the layout, so that my attention stays where I put it.
 30. As a scientist, I want the desk to copy each figure into its own store, so that a later `rm -rf` of my output directory doesn't gut my desk.
 31. As a scientist, I want previous versions of each sheet retained, so that "what did this look like before that change" is recoverable.
@@ -89,13 +90,14 @@ agent iterates.
 40. As a scientist, I want the browser to reconnect on its own if the server restarts, so that a stale tab doesn't silently stop updating.
 41. As a scientist, I want to put a figure on a labmate's desk with `/desk path/to/fig.svg --to <their machine>`, so that showing someone a result is one command instead of a file transfer and a message.
 42. As a scientist, I want more than one desk — one per paper, say — and to switch between them on the page, so that `/desk` lands on whichever desk I have out and the others keep their layouts untouched.
-43. As a scientist, I want to pin a comment on a figure — on a region, a point, or the whole sheet — and see it stay there through new versions until I resolve it, so that what I think is wrong with a plot is recorded where it is wrong, not in a chat I will scroll away from.
+43. As a scientist, I want to pin a comment on a figure — on a region, a point, or the whole sheet — and see it stay there through new saves until I resolve it, so that what I think is wrong with a plot is recorded where it is wrong, not in a chat I will scroll away from.
 44. As a scientist, I want to type `/desk feedback` and have the agent read my comments back — where each one is, in terms it can act on — fix the plotting code, and re-run it so the sheet updates under my comments, so that critiquing a figure is pointing at it rather than describing it, and the fix lands where I am already looking.
 45. As a scientist, I want a **feedback** button on the sheet I am looking at, so that once my comments are pinned the agent that made the figure starts on them without my going back to the terminal to say so.
 46. As a scientist, I want a **download** button on the sheet I am looking at that gives me the file exactly as it was published — the real SVG, PNG, or PDF, not a screenshot — so that the figure I approved on the desk is the one that goes into the slide or the manuscript.
 47. As a scientist, I want to type `desk export` and get a directory holding every comment I ever pinned on my figures, open and resolved, with the figure as it was when I pinned each one and as it was when I resolved it, so that what I said about a hundred plots is a record I can hand to a different agent to learn from, or distil into a skill, rather than something that evaporated with the chat.
-48. As a scientist, I want to pin a **question** on a figure — a comment that starts with `#question` — that stays on it through every new version until I resolve it, and to get the agent's answer back in a thread under it, so that "is this the raw trace or filtered?" is asked where I am looking and answered where I asked, rather than being wiped by the next re-run or buried in the chat.
+48. As a scientist, I want to pin a **question** on a figure — a comment that starts with `#question` — that stays on it through every save until I resolve it, and to get the agent's answer back in a thread under it, so that "is this the raw trace or filtered?" is asked where I am looking and answered where I asked, rather than being wiped by the next re-run or buried in the chat.
 49. As a scientist, I want markdown, PDFs, and HTML pages read and commented on as what they are — at a size I can read, by selecting the words I mean — so that a plan or a manuscript gets on the desk what a plot gets, and the agent gets a line number rather than a rectangle.
+50. As a scientist, I want to see when an agent is still working on a sheet, not be able to comment on it until it is done, and have version numbers count what I have judged rather than what the agent tried on the way, so that I never give feedback on something half done and "v3" means the third thing I looked at.
 
 ## Implementation Decisions
 
@@ -129,15 +131,15 @@ dropped: it existed only for iPad Safari, mobile is out of scope, and the
 **Modules.**
 
 - *Store* — owns the content store and sheet records. Publishing copies the file
-  in (never references it in place) and appends a version. Owns trash,
-  tombstones, and the comments on a sheet. Retains the last 20 versions per
-  sheet, plus any older one a comment names.
+  in (never references it in place) and appends a save. Owns trash,
+  tombstones, and the comments on a sheet. Retains the last 20 saves per
+  sheet, plus any older one a comment names or the user kept.
 - *Layout* — owns desk state: position, size, z-order, pile membership, inbox
   membership, home viewport. Pure state transitions, persisted as JSON.
 - *Watcher* — watches source paths that have been published at least once,
   debounced ~300ms so a `savefig` is ingested once it has stopped writing. Some
   tools empty a file and take seconds to fill it, so an empty file is never a
-  version: the watcher waits for the next change, and a publish is refused.
+  save: the watcher waits for the next change, and a publish is refused.
 - *HTTP API* — publish endpoint, desk state read/write, static assets, SSE stream.
 - *Frontend* — canvas rendering and direct manipulation.
 - */desk skill* — user-invoked Claude Code skill that resolves the target file
@@ -153,9 +155,43 @@ directories. Publishing a path subscribes to that path; nothing else on the
 filesystem can ever reach the desk. This makes flooding structurally impossible
 rather than something to defend against.
 
-**Publishing is idempotent on path.** Known path → new version on the existing
-sheet, position and size untouched. Unknown path → new sheet, placed in the
+**Publishing is idempotent on path.** Known path → new save on the existing
+sheet, unless its bytes are the ones the sheet has, position and size untouched. Unknown path → new sheet, placed in the
 inbox, never auto-placed on the desk.
+
+**Saves are the agent's, versions are the user's.** Story 50. Every save used to
+be a version. Counted on the maintainer's own desk, four saves in ten came
+within two minutes of the one before, an agent correcting itself, and comments
+were being pinned on pictures already replaced. So the two were taken apart. A
+**save** is one revision of the bytes: appended, never rewritten, with a content
+URL of its own that is cached forever. A **version** is a save the user marked,
+by commenting, resolving, replying, or pressing **keep**, and its number is its
+place among the marked ones. Nothing an agent does can move it. The page and
+every report speak in version numbers; saves appear only in the selector, below
+the versions, by the time they were made. **Keep** replaced *start new version*,
+which existed to get a clean number and which a save no longer needs. On disk a
+save is still called a version, so that an older desk can read the record; a
+sheet from before this keeps every number it had.
+
+**A sheet being worked on takes no comments.** From a save the watcher took in,
+or from when an agent reads feedback it had not read before, a sheet is *working*: a pencil
+writes on its margin, its saves swap without a ring, and the page will not start
+a comment. It ends when the agent says `desk done <path>` or presents it, when
+the user clicks the pencil in the bar, or by itself five minutes after the last
+save, fifteen after feedback was read and nothing saved. The limits are there
+because an agent can forget or be stopped, and a sheet must not stay shut on its
+account. `done` takes in the file first, since an agent says it before the
+watcher has seen what the script wrote. The first landing of a sheet, an
+explicit publish, and a sheet from another machine are never working, nor is one
+whose file changed long before the desk saw it, while it was down. A comment
+already being typed when work starts is finished and saved on the picture it was
+begun on; that is why the page does the blocking and the server does not refuse.
+Hooks into each harness, to learn when an agent's turn ends, were considered and
+cut: one command works in all of them.
+
+The pencil is animated with SVG's own attributes rather than CSS, since nothing
+on the desk's moving surface may become a layer of its own, and it holds still
+for a reader who asked for less motion.
 
 **Sending to another desk.** `/desk <path> --to <machine>` puts a figure on
 someone else's desk. The `desk` command reads the file and hands its bytes to
@@ -167,7 +203,7 @@ sender's absolute path, so sending the same file again updates that sheet in
 place while the same path from two machines stays two sheets. A sent sheet is
 never watched: the file it came from is on another disk, and a file at the
 same path on the recipient's machine is a different file. A relay that
-forwarded every new version from the sender's desk was designed and cut for
+forwarded every save from the sender's desk was designed and cut for
 v1: it needs a registry of remote subscriptions, fails silently in the
 background, and would resurrect a sheet the recipient had thrown away every
 time the sender's script re-ran. Sending again is a deliberate act, and that
@@ -197,17 +233,18 @@ for, and it needed no migration. The anchor is a rectangle in fractions of
 the content's natural box, a point being a rectangle of zero size and the
 whole sheet being no anchor at all, or it is words, or a thing on a page
 (story 49, below); nothing the browser measured is stored,
-so a pin lands on the same spot of a new version, and a comment made on a
+so a pin lands on the same spot of a new save, and a comment made on a
 sheet sent from elsewhere stays here. A PDF's natural box is in its own
-points, a many-page file being its pages stacked. A new
-version resolves nothing and starts with a clean comment view: only
-comments open on the viewed version show as pins. The fullscreen version
-selector revisits retained figure revisions and their comments. **Start new
-version** copies the latest stored figure into a fresh revision, keeping its
-comments on their original versions; it rejects a stale latest-version number.
-Markdown and HTML do not have it, since their comments go with their words.
-Adding and resolving from the page names the version being viewed. Badges
-and agent feedback count only open comments on the latest version.
+points, a many-page file being its pages stacked. A save
+resolves nothing. Only comments open on the save being viewed show as pins, and
+the fullscreen selector revisits retained ones and their comments. Until an
+agent has read a comment it is open on every later save, because a save made
+before then cannot be an answer to it; `desk feedback` tells the desk which
+comments it printed, and the comment keeps that as `given_version`. From then on
+the rules below apply. With `--all` the agent is looking round, and with `--then`
+it has not read anything yet, so neither is recorded.
+Adding and resolving from the page names the save being viewed. Badges
+and agent feedback count only comments open on the latest save.
 A version a comment names is not evicted while the comment
 exists (story 47); one evicted before that rule, the comment still names.
 Every add, resolve, and remove emits `sheet.changed` carrying the
@@ -267,7 +304,8 @@ Who listens is the harness's business and lives in the skill, not the
 server: an agent whose harness wakes it when a background command exits runs
 the wait itself after every `desk present`; one whose harness cannot hands
 the report to a command of its own with `--then`, which pushes a prompt into
-the session the harness's way. Waiting reads and nothing else, and it is
+the session the harness's way. Waiting writes nothing until there is a report
+to print, and then only that it was read, and it is
 the one thing here the agent starts on its own: the wait is the agent's to
 hold, the ask is the user's to make, and nothing arrives until they do.
 What stays cut: the desk learning which session presented a sheet, which the scope rule
@@ -282,15 +320,15 @@ Nothing is rendered or resampled on the way out: markdown comes back as
 markdown, not as the page the sheet shows, and an unreadable file comes
 back as its own bytes, not the error page. It shows on every sheet, sent
 ones included — a copy is what the user wants to take away. What downloads is
-the version on screen.
+the save on screen.
 
 **Export is the user's record of the critique, off the desk.** Story 47.
 Comments are the only thing on the desk that are a judgement rather than a
 picture, and given enough of them they are a dataset: what one person
 pointed at, what they said, and what the figure looked like before and
 after. `desk export [path] [--all] [--out DIR]` writes that to a directory
-another agent can open without the desk: a `manifest.json`, the retained
-version files byte for byte, and a one-page `README.md` that says how to
+another agent can open without the desk: a `manifest.json`, the files of the
+retained versions and the latest save byte for byte, and a one-page `README.md` that says how to
 read it. It has the scope of `desk feedback`, exports every comment, open
 and resolved — resolved ones being the interesting half of a record — and,
 like `feedback`, it reads through the API, never starts the server, and
@@ -314,17 +352,17 @@ is the user's command, not part of the loop.
 48. It rests on one observation: sometimes the user
 looking at a figure has nothing to fix, only something to ask, and the
 comment that carries the ask had the wrong lifetime. A plain comment is
-about the version it was made on, so a new version starts clean and
-`feedback` counts only the latest — right for "the legend covers the data",
+about the version it was made on, so once an agent has read it the next save
+starts clean and `feedback` counts only the latest — right for "the legend covers the data",
 wrong for "is this the raw trace?", which the next re-run would hide
 unanswered. So a comment the user begins with `#question` is stored with
 `kind: "question"`, the tag stripped, and one rule changes for it: it is
-open on the version it was asked on and every later one, until the user
+open on the save it was asked on and every later one, until the user
 resolves it. That one predicate (`open_on`, in the store) gives the badge, the feedback button, `present`'s third
 line, and the report. A question has a `replies` thread, and the thread is
 the one place an agent writes on the desk: `desk answer <path> <n> "..."`
 posts `{"op": "reply", "author": "agent"}`, which the desk refuses on a
-plain comment, a resolved question, or a stale version, so the agent still
+plain comment or a resolved question, so the agent still
 cannot add, resolve, or remove anything, and its words land under the
 user's question, never on the figure. The user follows up in the same
 thread from the popover, and resolves it when they are done; the report
@@ -348,17 +386,17 @@ the page and its source agree on, and does so when asked rather than when
 the comment is made, so the page never says where anything is, only what was
 selected. Words a script wrote are in no line, and the report says so.
 
-*Which versions it is open on.* A plain comment belongs to the version it was
-made on. On a document that rule would lose comments: an agent edits the file
-itself, one comment at a time, and each edit is a version, so the first fix
+*Which saves it is open on.* Once an agent has read it, a plain comment belongs
+to the version it was made on. On a document that rule would lose comments: an agent edits the file
+itself, one comment at a time, and each edit is a save, so the first fix
 would hide the rest. A plain comment on a passage or an element is therefore
-also open on each later version until what it is on is gone, which is what a
+also open on each later save until what it is on is gone, which is what a
 change to it looks like; a chart with no words that is drawn again at another
 size is the same chart. Once gone it stays gone. What a script wrote was never
 in the file, so no version of the file can be seen to have lost it, and a
 comment on that is open until the user resolves it. One on a box or a whole
 sheet behaves as it always has. A question's box on a PDF keeps to its page,
-wherever a new version puts that page, and goes if the page does. The server
+wherever a new save puts that page, and goes if the page does. The server
 decides all of this (`open_on` and `moved`, on every comment) and the page
 repeats nothing.
 
@@ -368,7 +406,7 @@ zooms. A PDF is shown a page to a picture, each fetched as it comes into view,
 with its words laid unseen over it to be selected. The line numbers down the
 margin of a manuscript are not among its words, or one more sentence would
 change what every comment below it is on. Every comment on a document, and on
-words anywhere, is also a number in the bar, which goes to it. A version that
+words anywhere, is also a number in the bar, which goes to it. A save that
 arrives while a comment is being written waits until it is written. On the desk
 a PDF is its first page, and its margin says how many more there are.
 
@@ -430,7 +468,7 @@ Sheets clamp to the slab; paper does not hang off a desk. The accepted cost is
 that a full desk must be curated rather than escaped from.
 
 **Two skins, one structure.** The desk comes in `day` — an oak table in a
-coffee shop, on a warm terrazzo floor, under flat window light — and `night` —
+coffee shop, on a pale stone floor out of focus below it, by a big window — and `night` —
 dark walnut under a single warm lamp that is a real object at a fixed spot on
 the desk, so panning moves the pool with the wood. `desk.css` owns structure
 and holds no colour of its own; `skins.css` holds nothing but colour, light,
@@ -444,12 +482,21 @@ cue on a sheet lands on its 3px paper margin. A sheet in an unlit corner is not
 dimmed — only its surround is. That is physically wrong and deliberate: the
 figures are the point.
 
-**The coffee is a photograph.** Drawn gradients could not make a convincing
-crema or latte art at the size the cup is displayed, so the coffee is a
-public-domain photograph masked to the cup's rim circle, and CSS draws the
-ceramic rim and handle around it. It is the only binary asset in the repo and
-`web/ASSETS.md` records its source, licence, and processing. Each skin grades
-the same cup into its own light, which is also how the cup goes cold.
+**The wood, the plants and the coffee are pictures.** They were drawn at
+first, in CSS and SVG so that the repo held no pictures, and they looked it: a
+grain like sand dunes, and clip-art leaves. Now the wood is photographed veneer
+and the rest are renders of real models. Each is taken from directly above, once per skin, in that skin's own light and with its own
+shadow. All the light on the desk comes from the upper left, on the props, the
+paper and the slab's edge alike, because light that disagrees with itself is
+what makes a picture of a desk look fake. The slab is one picture of the whole
+desktop, so that no board repeats, with a small tile of pores over it to stay
+crisp at 100%. There is no blending or masking in it, which Safari draws
+slowly. `web/ASSETS.md` records where everything came from.
+
+It is scenery, and it is kept quiet: the wood is low in contrast, the plants
+stay in the corners the window crops, and nothing moves that did not move
+before. A prop that is noticed before the figure is wrong, however good it
+looks. A picture has one handle, a filter, which is how the cup goes cold.
 
 **Connection state is the coffee, not a banner.** A mug at the near-right
 corner steams while the SSE stream is live; when it drops the steam wafts away
@@ -459,8 +506,9 @@ so an outage lasting 20s escalates the cup, and the same fact is carried in
 words on an `aria-live` region throughout.
 
 **Live updates over SSE**, not WebSocket — one-way is all that is needed and the
-browser reconnects on its own. A sheet update swaps the image silently and
-paints a ~600ms highlight ring. No movement, no scroll, no focus change.
+browser reconnects on its own. A sheet update swaps the image silently, and a
+~600ms highlight ring is painted when the sheet is ready rather than on each
+save. No movement, no scroll, no focus change.
 The state carries a `boot` value minted once per server process; a page that
 reconnects and sees a different one reloads itself, after any comment being
 written is saved or cancelled, so an open tab never keeps running code the
@@ -491,14 +539,17 @@ state, subscribe to SSE. This covers store, watcher, tombstones, and versioning
 without a single unit test below it. Behaviors to cover:
 
 - Publishing an unknown path creates a sheet in the inbox.
-- Publishing a known path creates version 2 and leaves position and size untouched.
-- Modifying a watched file on disk produces a new version and an SSE event.
-- A rapid burst of writes to one file debounces into a single version.
-- An empty file never becomes a version, however long it stays empty.
+- Publishing a known path adds a save and leaves position and size untouched.
+- Modifying a watched file on disk produces a new save and an SSE event.
+- A rapid burst of writes to one file debounces into a single save.
+- However often an agent saves, the version number stays; a comment, a resolve, a reply, and a keep each make a version.
+- A watched save, and feedback being read, start work on a sheet; done, a present, and time end it.
+- A comment nobody has read stays open through every save.
+- An empty file never becomes a save, however long it stays empty.
 - Publishing copies the file: deleting the source afterwards leaves the sheet intact.
 - Trashing tombstones: a subsequent file change does NOT resurrect the sheet.
 - An explicit publish of a tombstoned path restores it.
-- Version retention caps at 20.
+- Save retention caps at 20, and versions a comment names or the user kept stay past it.
 - Disallowed extensions are rejected.
 
 *Seam 2 — the layout model.* Extract desk state transitions (place, move,
@@ -521,12 +572,12 @@ Deliberately cut during design, each for a stated reason:
 - **HTTPS, tokens, passwords, any auth.** Tailscale is the perimeter.
 - **MCP server.** Binds to one client for no gain over a shell command.
 - **Model-invoked presentation.** User types `/desk`; the model never fires it.
-- **Read-back / acknowledgement.** Cut as "the agent learns nothing about whether the user looked", and reversed in one direction only: story 44, then story 45. The agent can read the user's comments when the user asks it to (`/desk feedback`, a `desk present` that reports open comments, or the feedback button on the sheet, which wakes a `desk feedback --wait`). What stays cut: the agent still learns nothing about whether the user looked, nothing reaches it unasked, and it cannot acknowledge or resolve. It can reply in exactly one place, a question's thread (story 48).
+- **Read-back / acknowledgement.** Cut as "the agent learns nothing about whether the user looked", and reversed in one direction only: story 44, then story 45. The agent can read the user's comments when the user asks it to (`/desk feedback`, a `desk present` that reports open comments, or the feedback button on the sheet, which wakes a `desk feedback --wait`). What stays cut: the agent still learns nothing about whether the user looked, nothing reaches it unasked, and it cannot resolve. It does leave two marks, since story 50: which comments it has read, and that it is done. Neither is a judgement of whether a comment was met. It can reply in exactly one place, a question's thread (story 48).
 - **Annotation and two-way feedback.** Cut as "storage should not preclude it later, but no code now", and reversed once the desk had proved it gets used: story 43. What stays cut is agent-authored text, save one kind — the agent never writes, resolves, or removes a comment, and replies only to a question, in its thread (story 48) — freehand drawing, and painting over a figure, except for the pins themselves.
 - **Directory watching, watch registry, drop directory, inbox flood caps.** All obsoleted by implicit path watching.
 - **A renderer for each format.** `.jsx`, `.ipynb`, `.docx`, and so on. A React component is source, not something to look at: showing one needs node, a bundler, and props the desk cannot invent. The agent that wrote it can build it into one HTML file, and an HTML sheet takes comments on its words and elements (story 49). The same goes for anything else: a new format is welcome as HTML.
 - **A document viewer's furniture.** No outline, thumbnails, search, or comment sidebar, no typeset equations and no coloured code. The words are readable, selectable, and commentable; the rest is an editor's job.
-- **Cross-machine watching.** A desk watches files on its own disk only. Sending (`--to`) puts a *copy* on another desk, updated when it is sent again and not before; the relay that would forward every version was cut as the zombie the trash exists to prevent. This narrows the original cut of "multi-machine publishing", reversed for one case: one person's figure on another person's desk.
+- **Cross-machine watching.** A desk watches files on its own disk only. Sending (`--to`) puts a *copy* on another desk, updated when it is sent again and not before; the relay that would forward every save was cut as the zombie the trash exists to prevent. This narrows the original cut of "multi-machine publishing", reversed for one case: one person's figure on another person's desk.
 - **3D and volumetric viewers.**
 
 ## Further Notes

@@ -13,20 +13,37 @@ one the page shows and the one everything lands on. The first is called
 
 **Sheet** — one file on the desk: a **figure** (SVG, PNG, a one-page PDF) or a
 **document** (markdown, HTML, a longer PDF). A sheet has a position, a size, a z-order,
-and an ordered list of versions. It is the unit the user drags, resizes, piles,
+and an ordered list of saves, some of which are its versions. It is the unit the user drags, resizes, piles,
 and trashes.
 
-**Version** — one revision of a sheet's content. Publishing the same source path
-again appends a version; it never creates a second sheet. The last 20 are
-retained, and so is any older one a comment names: the version it was made
-on, and the version it was resolved on.
+**Save** — one revision of a sheet's content, as the agent wrote it. Publishing
+the same source path again appends a save, unless the bytes are the ones it
+has; it never creates a second sheet. The
+last 20 are retained, and so is every older one that is a version the user kept
+or a comment names. A save has no number the user sees: on the page it is the
+time it was made.
+
+**Version** — a save the *user* marked, by commenting on it, by resolving or
+replying on it, or by **keeping** it. Versions are numbered in the order they
+were marked. The number belongs to the user: an agent may save thirty times and
+it does not move. The latest save, when nobody has marked it, goes by the number
+it would get.
+
+**Working** — what a sheet is while an agent is changing it: from a save of a
+watched file, or from when the agent reads feedback it had not read, until the agent
+says it is **done**, the user lifts the pencil, or five minutes pass without a
+save (fifteen, after feedback was read and nothing saved). The page shows it as
+a pencil writing on the paper margin, and takes no new comments on the sheet
+until it ends. A sheet with an origin is never being worked on.
 
 **Comment** — a note the user pins on a sheet, in the fullscreen view, with an
 **anchor**. It is a record on the sheet,
 not layout, and it names the version it was made on. A comment is **open**
-until the user resolves it; it belongs to its original version and rides with the sheet through new versions,
-the trash, and a restart. One on a passage or an element is also open on each
-later version until what it is on is gone. Only the user writes one. A comment is either a
+until the user resolves it, and rides with the sheet through new saves, the
+trash, and a restart. Until an agent has read it, it is open on every later save
+too, since none of them can be an answer to it. Once read, one on a box or a
+whole sheet stays behind at the next save, and one on a passage or an element is
+open on each later save until what it is on is gone. Only the user writes one. A comment is either a
 plain comment, which asks for a change, or a **question**.
 
 **Anchor** — what a comment is pinned to. A **box**: a rectangle of a figure
@@ -37,18 +54,19 @@ sheet.
 
 **Question** — a comment the user began with `#question`: something asked
 about the figure rather than wanted of it. It is kept open across new
-versions, counted and shown on every version from the one it was asked on
+saves, counted and shown on every one from the one it was asked on
 until the user resolves it, and it has a **thread**: the replies under it, in
 order, each by the user or by the agent. Only a question has a thread. The
 `#question` tag is not part of its text.
 
-**Feedback** — what is waiting on a sheet's latest version: the comments and
+**Feedback** — what is waiting on a sheet's latest save: the comments and
 questions open on it. The agent reads it back with `desk feedback`: where each
 one is — the lines or the page of a passage, and its words; the fractions and
 pixels of a box — what it says, and, for a question, its
 thread so far. Feedback reaches the agent only when the user asks for it:
 by typing `/desk feedback`, or by pressing **feedback** on the sheet, which
-wakes an agent holding `desk feedback --wait`. Resolved comments are not
+wakes an agent holding `desk feedback --wait`. Reading it leaves one mark: the
+desk notes which comments the agent has been given. Resolved comments are not
 feedback.
 
 **Store** — the desk's own copy of every published file. Publishing copies the
@@ -62,7 +80,7 @@ is the sheet's *identity*: same path means same sheet, forever.
 named by its tailnet machine name, or its hostname when it has no tailnet. A
 sheet with an origin is a copy: this desk
 cannot watch the file it came from, and only the next send from the same
-origin adds a version. A sheet published here has no origin.
+origin adds a save. A sheet published here has no origin.
 
 **Inbox** — the strip at the edge of the desk where new sheets land. A sheet in
 the inbox has not been placed. Nothing leaves the inbox except by the user
@@ -88,8 +106,8 @@ its own.
 
 ## Verbs
 
-**Publish** — hand a file to the desk. Known source path → new version on the
-existing sheet, position and size untouched. Unknown source path → new sheet in
+**Publish** — hand a file to the desk. Known source path → new save on the
+existing sheet, unless the bytes are unchanged, position and size untouched. Unknown source path → new sheet in
 the inbox.
 
 **Present** — what the *user* does by typing `/desk`. Resolves a file, then
@@ -105,6 +123,13 @@ recipient's inbox, exactly as an agent's does.
 a path subscribes to it. There is no watch registry, no configured directory,
 and no way for an unpublished file to reach the desk.
 
+**Done** — what the *agent* says with `desk done` when it has finished a round
+of work on a sheet. It ends **working**, so the ring plays and the user can
+comment. Presenting the sheet says the same.
+
+**Keep** — what the *user* does, with the **keep** button, to make the save on
+screen a version without commenting on it.
+
 **Place** — move a sheet from the inbox onto the desk. Only the user places.
 Nothing auto-places, auto-tiles, or reflows.
 
@@ -118,12 +143,12 @@ comment stays on the sheet, closed, naming the version that was on screen.
 Only the user resolves, and only the user removes; the agent never does either.
 
 **Answer** — what the *agent* does to an open question, with `desk answer`:
-one reply in its thread. The one thing an agent writes on the desk. It cannot
+one reply in its thread. The only words an agent writes on the desk. It cannot
 answer a plain comment or a resolved question, and answering resolves
 nothing; the user follows up in the thread, or resolves it, on the page.
 
 **Export** — what the *user* does with `desk export` to take a sheet's
-comments, open and resolved, and its retained versions off the desk as a
+comments, open and resolved, and its versions off the desk as a
 directory another agent can read without it. A read: it never changes the
 desk. The only words in it an agent wrote are its answers, in the threads
 of questions.
@@ -138,13 +163,13 @@ of questions.
 
 2. **Layout authority is exclusively the user's.** The agent cannot specify
    position, size, or grouping. Its authority ends at the inbox. The agent
-   may read feedback, and it may answer a question in its thread, and that
-   is the whole of what it writes on the desk: it never adds, resolves, or
+   may read feedback, say it is done, and answer a question in its thread,
+   and that is the whole of what it writes on the desk: it never adds, resolves, or
    removes a comment, and its answer lands under the user's question, never
    on the figure.
 
-3. **Updates never steal attention.** A sheet updating swaps its image and
-   paints a brief highlight ring. No movement, no scroll, no focus change, no
+3. **Updates never steal attention.** A sheet being worked on swaps its image
+   silently, and paints a brief highlight ring once, when it is ready. No movement, no scroll, no focus change, no
    reflow.
 
 4. **The server runs on the same machine as the agent.** Watching is a

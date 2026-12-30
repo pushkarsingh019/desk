@@ -35,8 +35,10 @@ loop, and it is theirs to drive:
    they selected, or the whole sheet — each with a few words.
 3. The user types `/desk feedback`, says they have left comments, or presents
    again and the command says there are open comments.
-4. You read the feedback and fix the code. The watched sheet updates itself.
-5. The user looks again and resolves what is fixed. What is not stays open.
+4. You read the feedback and fix the code. The watched sheet updates itself,
+   and shows the user that you are at work on it.
+5. You run `desk done <path>`, and the sheet is theirs again.
+6. The user looks again and resolves what is fixed. What is not stays open.
 
 You never close that loop yourself. **You never resolve, remove, edit, or
 add a comment.** You cannot — there is no command for it, and that is
@@ -45,6 +47,30 @@ user says when it has been met. The one thing you write on the desk is an
 **answer** to a **question** — a comment the user began with `#question`,
 which the report marks as one — with `desk answer`. That goes in a thread
 under their question, never on the figure, and it resolves nothing.
+
+### Say when you are done
+
+```
+desk done <path> [<path> ...]
+```
+
+From your first save, or from when you read the feedback, the sheet shows a
+pencil: an agent is at work. **The user cannot comment on it until you say you
+are done.** So:
+
+- **Save as often as you like.** Saves are not versions. The version number
+  moves on only after the user has commented on what they see, or kept it. Look at what you made and fix it before
+  they are asked to look.
+- **End every round of work on a sheet with `desk done <path>`**, once the file
+  on disk is the one you want them to see, before you tell them to look. Do it
+  even when the round began in the chat and not on the desk, and even when you
+  read the feedback and changed nothing. Name every sheet you touched.
+- If you stop to ask the user something about it, run it first, too.
+
+It prints the version and `ready for the user`. If it adds `1 comment on it you
+have not read — run: desk feedback <path>`, the user wrote while you worked:
+run that and act on it. If it says the path is not on the desk, there was
+nothing to hand over; go on.
 
 ## Presenting
 
@@ -72,8 +98,9 @@ reading them is ignoring the user.
 The sheet has a **feedback** button. When the user presses it, the desk wakes
 whoever is holding `desk feedback --wait` on that sheet, and the report comes
 to you without the user coming back to the terminal. So after every
-successful `desk present` (not `--to`), start listening, the way your harness
-can. Leave the path out if you presented without one: it then hears any sheet
+successful `desk present` (not `--to`), and again after every `desk done` when
+you are no longer listening, start listening, the way your harness can: a report
+ends the wait that brought it, and without a new one the button reaches nobody. Leave the path out if you presented without one: it then hears any sheet
 from this directory.
 
 - **Claude Code** — run `desk feedback --wait <the path you presented>`
@@ -95,7 +122,7 @@ from this directory.
 - **pi** — nothing to do: the `desk-feedback` extension listens for the
   whole session, and the report arrives as a message.
 
-`--wait` reads and nothing else. It holds for 110 minutes at most, answers
+`--wait` holds for 110 minutes at most, answers
 within a second of the button, and exits nonzero if the desk stops. `--then
 COMMAND` runs the command with the report on stdin and the sheet's path in
 `$DESK_SHEET`, only when someone asked. A report that arrives this way is the
@@ -107,8 +134,8 @@ number, before anything else.
 The desk **watches** every path it has been given. Re-running the plotting
 script updates that sheet in place by itself, so present a figure the first
 time and afterwards let the file speak for itself. This is also how a fix
-reaches the user: re-run the script, and the sheet under their comments
-changes.
+reaches the user: re-run the script, the sheet under their comments changes,
+and `desk done <path>` tells them it is finished.
 
 A sheet is one file. A picture that a markdown or HTML file links to beside it
 on disk (`![](figs/a.png)`) shows as missing on the desk: present the picture
@@ -139,6 +166,12 @@ directory you are working in, newest first. That is the command to run when
 the user says they have left comments, with no path. Reach for `--all` only
 when the user asks about the whole desk, and for `<path>` when they name a
 figure.
+
+**Read the feedback before you change a figure, even when the user asked in the
+chat**: reading it is what tells the desk that your next save may be the answer
+to a comment. A comment you have not read stays open through every save.
+`--all` is only a look round and does not count as reading: before you act on a
+sheet you found that way, run `desk feedback <path>` on it.
 
 It never starts the server. It prints, per sheet, the source path, where it
 came from if it was sent from another machine, and the current version; and
@@ -182,7 +215,7 @@ On a figure it comes three ways, and you should use all of them:
   and the current pixels are what you have.
 
 A comment marked `question` is not a change request: the user wants an
-answer, not a different figure. It stays open on every new version until
+answer, not a different figure. It stays open through every save until
 the user resolves it, so it is in the report again and again until you have
 answered it, with `(unanswered — run: desk answer ...)` under it whenever
 the last word in its thread is the user's. Replies already in the thread
@@ -204,7 +237,9 @@ For each open comment, in order:
 2. **Make the change** in the script that produces the file.
 3. **Re-run the script** so the watched sheet updates in place. Do not
    present it again unless the file moved; the desk already watches it.
-4. **Tell the user to look at the desk and resolve what is fixed.** Say which
+4. **Look at the result yourself**, and go back to 2 until it is right.
+5. **Run `desk done <path>`.** Until you do, the user cannot comment.
+6. **Tell the user to look at the desk and resolve what is fixed.** Say which
    comment numbers you addressed and how. Do not tell them it is fixed as if
    that were settled — they decide that, on the figure, by resolving.
 
@@ -213,10 +248,10 @@ On a **document** the work is a little different:
 - A markdown sheet, and usually an HTML one, *is* the source: edit the file
   the report names. There is no script to re-run. For a PDF, edit its source
   and build it again.
-- **Every save is a new version**, so read the whole report first, make all
-  the edits, and save once if you can. A comment on a rectangle, or on the
-  whole sheet, stays behind on the version it was made on. One on a passage or
-  an element you have not touched stays open on the new version; one whose
+- **Read the whole report first**, then make the edits, in as many saves as you
+  need. Once you have read them, a comment on a rectangle, or on the whole
+  sheet, stays behind on the version it was made on at your next save. One on a
+  passage or an element you have not touched stays open; one whose
   words you changed is taken as met, and leaves the report, and so is one on a
   thing with no words in it once its opening tag changes. Do not reword a
   passage in passing, or its comment goes with it.
@@ -235,14 +270,15 @@ For each open **question**, instead:
    The answer appears in the thread under their pin, marked as yours.
 2. If the question also asks for a change ("is this log? make it linear"),
    answer it *and* make the change, as above.
-3. Do not resolve it, and do not answer in the chat instead: they asked on
+3. Run `desk done <path>`, also when you only answered: reading the feedback is
+   what put the pencil on the sheet.
+4. Do not resolve it, and do not answer in the chat instead: they asked on
    the figure, so they are looking at the figure. The user follows up in the
    thread or resolves it when they are done; a follow-up comes back to you
    as feedback, marked unanswered again.
 
-`desk answer` is refused on a plain comment, on a resolved question, and
-when the sheet has changed under you; in each case read the error and run
-`desk feedback` again.
+`desk answer` is refused on a plain comment and on a resolved question; in
+either case read the error and run `desk feedback` again.
 
 A comment you could not act on — because it asks for data you do not have, or
 you do not understand it — you report as such, by number, and leave open.
@@ -292,6 +328,7 @@ never reports them, and `desk feedback` here never sees them.
 - `is not a sheet on the desk` — `desk feedback` was given a path that is not
   on the desk that is out. Check `desk status` for which desk that is, and the
   spelling of the path.
+- `not running` from `desk done` — nothing to do; go on.
 - `not running` from `desk feedback` — the desk is down, and feedback is not
   worth starting it for. `desk status` prints the log path; a `desk present`
   would start it.

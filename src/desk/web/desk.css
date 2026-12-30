@@ -10,8 +10,8 @@
  * it, because the wood is always behind or beside the paper and never on top
  * of it. Every material cue on a sheet lands on its 3px paper margin.
  *
- * The wood is expensive to rasterise at high zoom, so it cross-fades out above
- * 2x (`body.zoomed-in`). At 8x you are reading a figure, not the desk.
+ * Fine grain is only magnified into mush at high zoom, so it cross-fades out
+ * above 2x (`body.zoomed-in`). At 8x you are reading a figure, not the desk.
  *
  * This file owns STRUCTURE — geometry, stacking, gestures, and the shape of
  * every object on the desk. It owns no colours of its own: every material is a
@@ -25,42 +25,26 @@
      single flat tone there without this file knowing which. */
   --floor-bg: radial-gradient(120% 100% at 50% 40%, #191512, #0f0c0a);
   --floor-deep: #0f0c0a;
-  --slab-bg:
-    radial-gradient(ellipse 70% 55% at 42% 26%, rgba(255, 236, 204, .10), transparent 68%),
-    linear-gradient(101deg, rgba(255, 246, 232, .055) 0 18%, transparent 46%),
-    radial-gradient(ellipse 42% 9% at 30% 34%, rgba(92, 58, 32, .45), transparent 70%),
-    radial-gradient(ellipse 34% 7% at 68% 71%, rgba(88, 54, 30, .40), transparent 70%),
-    linear-gradient(#6d4a30, #5a3b26 55%, #4b3020);
+  /* The wood is two pictures and a light. `--wood` is the whole desktop, once,
+     so no board ever repeats. `--wood-fine` is a small tile of nothing but
+     pores and fibre, which keeps the wood crisp where the first is stretched.
+     `--slab-light` falls over both. `--slab-tone` is there until they load. */
+  --slab-tone: #6d4a30;
+  --wood: none;
+  --wood-fine: none;
+  --wood-fine-strength: 1;
+  --slab-light: none;
   --slab-shadow:
     inset 0 2px 0 rgba(255, 238, 208, .30),
     inset 0 -22px 26px -20px rgba(24, 12, 4, .55),
     0 6px 10px rgba(10, 6, 3, .45),
     0 30px 56px rgba(10, 6, 3, .55);
 
-  /* The fibre plate is generated once by desk.js as a black alpha mask, so
-     each wood tints the same plate rather than needing its own. */
-  --grain-ink: #3a2415;
-  --grain-size: 512px;
-  --grain-opacity: 1;
-
-  /* The lamp pool, for skins that have one. Off by default. It sits at a fixed
-     spot in DESK coordinates, near where the desk opens, so panning moves the
-     pool with the wood — the lamp is bolted to the table. */
-  --lamp-bg: none;
-  --lamp-size: 0px;
-  --lamp-x: 820px;
-  --lamp-y: 620px;
-
-  /* Plants. */
-  --leaf-hi: #5b8a4a;
-  --leaf-mid: #467240;
-  --leaf-lo: #35603a;
-  --pot: #a9633c;
-  --pot-lip: #8c4e2d;
-  --soil: #2f2119;
-  --plant-shadow: rgba(20, 10, 4, .34);
-  --plant-a-opacity: 1;
-  --plant-b-opacity: 0;
+  /* The things standing on it, each pictured in its skin's own light. A
+     skin that does not want one leaves it out. */
+  --plant-a: none;
+  --plant-b: none;
+  --cup: none;
 
   /* paper and its ink */
   --paper: #ffffff;
@@ -80,14 +64,6 @@
   --alu-lo: #55514b;
   --tray-well: linear-gradient(90deg, #17130f 0%, #100d0a 82%, #0a0806 100%);
 
-  /* The coffee: one photographed cup, graded into each skin's light. The
-     handle tones are sampled from latte.png's own rim, so a drawn handle and
-     a photographed cup read as one object. */
-  --cup-filter: none;
-  --ceramic: linear-gradient(148deg, #fbfcf8 0%, #eef1e9 34%, #d1d8ca 70%, #a9b0a4 100%);
-  --ceramic-handle-lit: #eaf1ec;
-  --ceramic-handle: #d1d8ca;
-  --ceramic-handle-lo: #a9b0a4;
   --steam-ink: rgba(255, 248, 236, .30);
 
   --ink: #ece6dc;
@@ -105,14 +81,19 @@
   --comment-badge: #c2255c;
   --comment-badge-ink: #ffffff;
 
+  /* The pencil on a sheet an agent is working on, and what it writes. */
+  --pencil: #e5b335;
+  --pencil-lo: #c08c22;
+  --pencil-ink: #77706a;
+
   --radius: 2px;
 
   /* Three static layers. The first is contact darkening — the single most
      load-bearing cue that a sheet is lying ON something. Never animated. */
   --paper-shadow:
-    0 1px 1px rgba(38, 22, 10, .34),
-    0 3px 7px rgba(38, 22, 10, .20),
-    0 14px 24px -9px rgba(30, 16, 6, .34);
+    1px 1px 1px rgba(38, 22, 10, .34),
+    2px 3px 7px rgba(38, 22, 10, .20),
+    8px 14px 24px -9px rgba(30, 16, 6, .34);
 }
 
 * { box-sizing: border-box; }
@@ -208,52 +189,46 @@ button:active { transform: translateY(1px); }
   z-index: 0;
   pointer-events: none;
   border-radius: 14px;
-  background: var(--slab-bg);
+  background: var(--slab-tone) var(--wood) 0 0 / 100% 100% no-repeat;
+  image-rendering: optimizeQuality;
   /* The bullnose edge: a lit top lip, a roll into shadow at the far side, and
      the slab's own shadow falling onto the floor. All static. */
   box-shadow: var(--slab-shadow);
 }
 
-/* Fibre, generated once at boot into a data URL by desk.js. Cross-fades out
-   above 2x zoom, where a 512px plate would only be magnified into mush. */
+/* Pores and fibre, at their real size. Cross-fades out above 2x zoom, where it
+   would only be magnified into mush. */
 #grain {
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: var(--grain-ink);
-  -webkit-mask-image: var(--grain-plate);
-  mask-image: var(--grain-plate);
-  -webkit-mask-size: var(--grain-size) var(--grain-size);
-  mask-size: var(--grain-size) var(--grain-size);
-  -webkit-mask-repeat: repeat;
-  mask-repeat: repeat;
-  opacity: var(--grain-opacity);
+  background: var(--wood-fine) 0 0 / 512px 512px;
+  image-rendering: optimizeQuality;
+  opacity: var(--wood-fine-strength);
   transition: opacity 220ms linear;
   pointer-events: none;
 }
 body.zoomed-in #grain { opacity: 0; }
 
-/* The lamp, for skins that light the desk rather than texture it. It lives
-   INSIDE the slab and therefore behind every sheet, which is the whole of why
-   a warm room never tints a white figure. */
-#lamp {
+/* The light on the wood, whether a window or a lamp. It is fixed to the desk,
+   so panning moves the pool with the wood, and it lives INSIDE the slab and
+   therefore behind every sheet, which is the whole of why a warm room never
+   tints a white figure. */
+#light {
   position: absolute;
-  left: var(--lamp-x);
-  top: var(--lamp-y);
-  width: var(--lamp-size);
-  height: var(--lamp-size);
-  margin: calc(var(--lamp-size) / -2) 0 0 calc(var(--lamp-size) / -2);
-  border-radius: 50%;
-  background: var(--lamp-bg);
+  inset: 0;
+  border-radius: inherit;
+  background: var(--slab-light);
   pointer-events: none;
 }
 
-/* The edge a dragged sheet has come up against. One element, class-toggled,
-   never animated. */
-#desktop.edge-n { box-shadow: inset 0 3px 0 var(--accent), var(--slab-shadow); }
-#desktop.edge-s { box-shadow: inset 0 -3px 0 var(--accent), var(--slab-shadow); }
-#desktop.edge-w { box-shadow: inset 3px 0 0 var(--accent), var(--slab-shadow); }
-#desktop.edge-e { box-shadow: inset -3px 0 0 var(--accent), var(--slab-shadow); }
+/* The edge a dragged sheet has come up against. Over the light, or it would be
+   lost in the dark away from a lamp. Class-toggled, never animated. */
+#desktop::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+#desktop.edge-n::after { box-shadow: inset 0 3px 0 var(--accent); }
+#desktop.edge-s::after { box-shadow: inset 0 -3px 0 var(--accent); }
+#desktop.edge-w::after { box-shadow: inset 3px 0 0 var(--accent); }
+#desktop.edge-e::after { box-shadow: inset -3px 0 0 var(--accent); }
 
 /* --- a sheet: paper lying on the desk ---------------------------------- */
 
@@ -295,6 +270,19 @@ body.zoomed-in #grain { opacity: 0; }
   text-overflow: ellipsis;
 }
 .sheet-version { font-size: 10px; color: #a9a29a; }
+/* An agent is at work on this one. In the chrome's flow, writing on the paper
+   margin and never on the figure. On a small sheet the writing goes first. */
+.pencil { flex: 0 1 62px; min-width: 25px; height: 20px; }
+.pencil svg { display: block; width: 100%; height: 100%; }
+.pencil .writing { fill: none; stroke-width: 1; stroke-linecap: round; stroke-linejoin: round; }
+.pencil .ink { stop-color: var(--pencil-ink); }
+.pencil .faded { stop-color: var(--pencil-ink); stop-opacity: 0; }
+.pencil .wood { fill: #ecd3a6; }
+.pencil .lead { fill: #2b2721; }
+.pencil .body { fill: var(--pencil); }
+.pencil .shade { fill: var(--pencil-lo); }
+.pencil .band { fill: #a9a9a9; }
+.pencil .rubber { fill: #d98a8a; }
 /* A sheet sent from another machine says so, in the same quiet grey as its
    version: it is information, not an alarm. */
 .sheet-origin { flex: 0 0 auto; font-size: 10px; font-style: italic; color: #a9a29a; white-space: nowrap; }
@@ -410,7 +398,7 @@ body.dragging .pile .sheet-shield { display: block; }
 
 /* A lifted sheet throws a longer, softer shadow and loses its contact line. */
 .sheet.dragging, .pile.dragging {
-  box-shadow: 0 26px 44px -10px rgba(20, 10, 4, .60), 0 6px 14px rgba(20, 10, 4, .35);
+  box-shadow: 15px 26px 44px -10px rgba(20, 10, 4, .60), 3px 6px 14px rgba(20, 10, 4, .35);
 }
 
 /* The update ring. box-shadow only: it paints outside the box and so cannot
@@ -448,7 +436,7 @@ body.dragging .pile .sheet-shield { display: block; }
   inset: 0;
   border-radius: var(--radius);
   background: #f6f3ee;
-  box-shadow: 0 1px 1px rgba(38, 22, 10, .30), 0 8px 16px -6px rgba(30, 16, 6, .34);
+  box-shadow: 1px 1px 1px rgba(38, 22, 10, .30), 5px 8px 16px -6px rgba(30, 16, 6, .34);
   z-index: -1;
 }
 .pile::before { transform: translate(4px, 5px) rotate(-.8deg); }
@@ -527,6 +515,7 @@ body.dragging .pile .sheet-shield { display: block; }
 }
 
 .inbox-item {
+  position: relative;
   /* Never shrink: a column flex container would otherwise squeeze twenty
      waiting sheets into unreadable slivers instead of letting the strip
      scroll. */
@@ -535,7 +524,7 @@ body.dragging .pile .sheet-shield { display: block; }
   border-radius: var(--radius);
   overflow: hidden;
   background: var(--paper);
-  box-shadow: 0 1px 1px rgba(0, 0, 0, .45), 0 6px 12px -4px rgba(0, 0, 0, .5);
+  box-shadow: 1px 1px 1px rgba(0, 0, 0, .45), 3px 6px 12px -4px rgba(0, 0, 0, .5);
   cursor: grab;
 }
 .inbox-item .preview {
@@ -572,6 +561,7 @@ body.dragging .pile .sheet-shield { display: block; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.inbox-item .pencil { position: absolute; right: 2px; bottom: 1px; width: 48px; background: var(--paper); }
 .inbox-item .from {
   display: block;
   padding: 0 4px 3px;
@@ -591,7 +581,7 @@ body.dragging .pile .sheet-shield { display: block; }
   opacity: .9;
   border-radius: var(--radius);
   overflow: hidden;
-  box-shadow: 0 26px 44px -10px rgba(20, 10, 4, .6);
+  box-shadow: 15px 26px 44px -10px rgba(20, 10, 4, .6);
   background: var(--paper);
 }
 
@@ -639,7 +629,7 @@ body.dragging .pile .sheet-shield { display: block; }
 #trash-drop {
   position: fixed;
   right: 46px;
-  bottom: 150px;
+  bottom: 172px;
   z-index: 45;
   display: none;
   width: 112px;
@@ -662,10 +652,10 @@ body.dragging #trash-drop { display: block; }
 #trash-panel {
   position: fixed;
   right: 46px;
-  bottom: 150px;
-  z-index: 50;
+  bottom: 172px;
+  z-index: 56;
   width: 260px;
-  max-height: 60vh;
+  max-height: min(60vh, 100vh - 380px);
   display: flex;
   flex-direction: column;
   background: linear-gradient(var(--leather), var(--leather-lo));
@@ -704,92 +694,49 @@ body.dragging #trash-drop { display: block; }
    purpose: an indicator you can pan away from is not an indicator. */
 #mug {
   position: fixed;
-  right: 54px;
-  bottom: 20px;
-  width: 104px;
-  height: 104px;
+  right: -16px;
+  bottom: -22px;
+  width: 200px;
+  height: 200px;
   z-index: 60;
   pointer-events: none;
 }
 
 body.offline #mug { z-index: 110; }
 
-/* The cup stands on the desk, so it casts a real shadow away from the same
-   light that falls across the slab. */
-#mug-shadow {
-  position: absolute;
-  left: 3px;
-  top: 7px;
-  width: 116px;
-  height: 110px;
-  border-radius: 50%;
-  background: radial-gradient(closest-side, rgba(22, 11, 4, .55), rgba(22, 11, 4, .26) 64%, transparent 80%);
-  filter: blur(5px);
-}
-
-/* The cup is a photograph masked to its rim circle (see web/ASSETS.md). Drawn
-   gradients could not make a convincing crema or latte art at this size, so
-   this is the one thing on the desk that is not vector.
-
-   Every skin shows the same cup and grades it into its own light with
-   --cup-filter. That is also how the cup goes cold: a filter is the only
-   handle a photograph gives you, and "drained of colour and darker" is exactly
-   what cold coffee looks like from above. */
-/* The rim is drawn and the coffee is photographed. Masking the photo at the
-   cup's full rim would mean keying out table speckle, which leaves a ragged
-   edge; masking it just inside the rim leaves a perfect circle. So the photo
-   stops there and CSS draws the ceramic around it — which has the further
-   virtue that the rim and the handle are now the same material, drawn the
-   same way, instead of a drawn handle butting against a photographed cup. */
-#mug-body {
+/* The cup, its saucer and the shadow they throw are one picture, taken from
+   directly above in each skin's light (see web/ASSETS.md). A filter is how it
+   goes cold: "drained of colour and darker" is exactly what cold coffee looks
+   like from above. */
+#mug-cup {
   position: absolute;
   inset: 0;
-  border-radius: 50%;
-  background: var(--ceramic);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, .45), inset 0 1px 0 rgba(255, 255, 255, .6);
-  filter: var(--cup-filter);
+  background: var(--cup) center / 100% 100% no-repeat;
+  image-rendering: optimizeQuality;
   transition: filter 1400ms ease-out;
-}
-#mug-body::before {
-  content: "";
-  position: absolute;
-  inset: 6px;
-  border-radius: 50%;
-  background: url("/latte.png") center / cover no-repeat;
-  /* The inner wall throws a shadow onto the surface, which is what stops the
-     coffee reading as a flat sticker pasted into a ring. */
-  box-shadow: inset 0 2px 5px rgba(24, 12, 4, .45);
 }
 
 /* The skin that forms on coffee left to go cold. */
 #mug-skin {
   position: absolute;
-  inset: 5%;
+  left: 57px;
+  top: 57px;
+  width: 86px;
+  height: 86px;
   border-radius: 50%;
   border: 1px solid rgba(190, 184, 172, .45);
   opacity: 0;
   transition: opacity 1200ms ease-out;
 }
 
-/* A ring concentric with the cup, of which only the right quarter is painted.
-   Sized so its inner edge meets the rim exactly, which is what makes the
-   handle read as part of the cup rather than as a crescent floating beside it. */
-#mug-handle {
+/* Round the saucer, and only seen when an outage has gone on for a while. */
+#mug-alarm {
   position: absolute;
-  left: -18px;
-  top: -18px;
-  width: 140px;
-  height: 140px;
+  left: 27px;
+  top: 27px;
+  width: 146px;
+  height: 146px;
   border-radius: 50%;
-  /* A 54-degree arc at three o'clock, lit along the same axis as the rim. */
-  background: conic-gradient(from 74deg, transparent 0deg,
-    var(--ceramic-handle) 3deg, var(--ceramic-handle-lit) 18deg,
-    var(--ceramic-handle-lo) 34deg, transparent 38deg);
-  /* The ring runs from the cup's rim outward, so the handle meets the cup. */
-  -webkit-mask: radial-gradient(circle at 50% 50%, transparent 0 51px, #000 52px 64px, transparent 65px);
-  mask: radial-gradient(circle at 50% 50%, transparent 0 51px, #000 52px 64px, transparent 65px);
-  filter: drop-shadow(1px 2px 3px rgba(0, 0, 0, .45));
-  transition: filter 900ms ease-out;
 }
 
 /* Three ribbons on mutually prime periods, so the plume never resyncs into a
@@ -798,16 +745,16 @@ body.offline #mug { z-index: 110; }
 #steam {
   position: absolute;
   left: 50%;
-  bottom: 78px;
+  bottom: 98px;
   width: 120px;
   height: 170px;
   transform: translateX(-50%);
   overflow: visible;
   fill: none;
   stroke: var(--steam-ink);
-  stroke-width: 8;
+  stroke-width: 9;
   stroke-linecap: round;
-  filter: blur(3.5px);
+  filter: blur(4px);
   transition: opacity 1200ms ease-out;
   -webkit-mask-image: linear-gradient(to top, #000 8%, transparent 94%);
   mask-image: linear-gradient(to top, #000 8%, transparent 94%);
@@ -831,72 +778,51 @@ body.offline #mug { z-index: 110; }
    a one-second blip in the stream must not flash at you — and the coffee goes
    cold. Cold means still, which is the whole point of the metaphor. */
 body.offline #steam { opacity: 0; }
-body.offline #mug-body { filter: saturate(.26) brightness(.6) contrast(.94); }
-body.offline #mug-handle { filter: saturate(.26) brightness(.66) drop-shadow(0 2px 3px rgba(0, 0, 0, .45)); }
+body.offline #mug-cup { filter: saturate(.26) brightness(.6) contrast(.94); }
 body.offline #mug-skin { opacity: 1; }
 
 /* A quiet cup is a quiet alarm, so a long outage escalates. One element, one
    animated shadow, and only once the stream has been gone for 20 seconds. */
 @keyframes mug-alarm {
-  0%, 100% { box-shadow: 0 1px 2px rgba(0, 0, 0, .35), 0 0 0 0 rgba(226, 86, 74, 0); }
-  50%      { box-shadow: 0 1px 2px rgba(0, 0, 0, .35), 0 0 0 7px rgba(226, 86, 74, .38); }
+  0%, 100% { box-shadow: 0 0 0 0 rgba(226, 86, 74, 0); }
+  50%      { box-shadow: 0 0 0 7px rgba(226, 86, 74, .38); }
 }
-body.stale #mug-body { animation: mug-alarm 3s ease-in-out infinite; }
+body.stale #mug-alarm { animation: mug-alarm 3s ease-in-out infinite; }
 
 @media (prefers-reduced-motion: reduce) {
   #steam path { animation: none; opacity: .3; }
-  body.stale #mug-body { animation: none; box-shadow: 0 1px 2px rgba(0, 0, 0, .35), 0 0 0 5px rgba(226, 86, 74, .38); }
+  body.stale #mug-alarm { animation: none; box-shadow: 0 0 0 5px rgba(226, 86, 74, .38); }
 }
 
 /* --- plants ------------------------------------------------------------- */
 
-/* Decoration, and nothing else: no hit area, no state, no behaviour. Each sits
-   at a window corner and is mostly cropped by it, so it reads as standing at
-   the desk's far edge instead of covering the work. A skin that wants no
-   plants sets its opacity to 0 rather than this file knowing about skins. */
+/* Decoration, and nothing else: no hit area, no state, no behaviour. Each is a
+   picture from directly above with its shadow, at a window corner and mostly
+   cropped by it, so it reads as standing at the desk's far edge instead of
+   covering the work. */
 .plant {
   position: fixed;
   z-index: 55;
   pointer-events: none;
-  transition: opacity 300ms ease;
+  background: center / 100% 100% no-repeat;
+  image-rendering: optimizeQuality;
 }
-.plant svg { display: block; width: 100%; height: 100%; overflow: visible; }
-
-#plant-defs { position: absolute; width: 0; height: 0; }
-
 #plant-a {
-  top: -96px;
-  right: -84px;
-  width: 300px;
-  height: 300px;
-  opacity: var(--plant-a-opacity);
+  top: -86px;
+  right: -140px;
+  width: 360px;
+  height: 360px;
+  background-image: var(--plant-a);
 }
 /* Clear of the 176px tray, so the plant stands beside the inbox rather than
    inside it. */
 #plant-b {
-  bottom: -66px;
-  left: 214px;
+  bottom: -57px;
+  left: 177px;
   width: 200px;
   height: 200px;
-  opacity: var(--plant-b-opacity);
+  background-image: var(--plant-b);
 }
-
-/* A soft pool cast away from the light. Blurred, offset, and weak — an opaque
-   ellipse under a plant reads as a saucer, which is what it was doing. */
-.plant-shadow { fill: var(--plant-shadow); filter: blur(13px); }
-
-.plant .pot { fill: var(--pot); }
-.plant .pot-lip { fill: var(--pot-lip); }
-.plant .soil { fill: var(--soil); }
-
-/* Colour reaches the blade by inheriting `fill` through the <use> shadow tree;
-   the venation inside the leaf is translucent black and needs no help. */
-.plant .leaf-back use { fill: var(--leaf-lo); }
-.plant .leaf-front use { fill: var(--leaf-hi); }
-.plant .leaf-front use.deep { fill: var(--leaf-mid); }
-/* The hindmost leaves sit under the pot, so the plant reads as a crown of
-   leaves around a rim rather than as leaves glued to a disc. */
-.plant .leaf-back { opacity: .9; }
 
 /* --- fullscreen: the sheet under the lamp ------------------------------- */
 
@@ -1085,7 +1011,21 @@ body.stale #mug-body { animation: mug-alarm 3s ease-in-out infinite; }
 #comment-selection { position: absolute; z-index: 110; }
 #comment-hint[hidden],
 #feedback-note[hidden] { display: none; }
-#fullscreen-feedback:disabled { opacity: .45; cursor: default; }
+#fullscreen-bar button:disabled { opacity: .45; cursor: default; }
+#fullscreen-work {
+  --pencil-ink: var(--ink);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px;
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: var(--ink);
+  white-space: nowrap;
+}
+#fullscreen-work[hidden] { display: none; }
+#fullscreen-work .pencil { flex: none; width: 62px; }
 
 /* The editor and the popover are screen-fixed: they sit beside a spot on the
    figure but never scale with it. */

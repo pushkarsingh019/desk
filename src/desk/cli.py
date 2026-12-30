@@ -9,6 +9,9 @@ a present that did not happen is never reported as one that did.
 in terms an agent can act on. It never starts the server: feedback is read,
 not made, and a desk that is not running has none.
 
+`desk done` says that the agent has finished with a sheet, so that the page
+stops showing it as being worked on and lets the user comment on it again.
+
 `desk export` writes a sheet's comments, open and resolved, and its retained
 versions to a directory another agent can open without the desk: the record
 of what the user said about a figure and what it looked like before and
@@ -266,7 +269,7 @@ def cmd_present(args) -> int:
         sheet = result["sheet"]
         where_it_went = (
             f"updated in place on {whose}'s desk"
-            if sheet["version"] > 1
+            if not is_new(result)
             else f"waiting in {whose}'s inbox"
         )
         print(f"{sheet['name']} v{sheet['version']} — {where_it_went}")
@@ -281,7 +284,7 @@ def cmd_present(args) -> int:
 
     result = publish(base, source)
     sheet = result["sheet"]
-    where_it_went = "updated in place" if sheet["version"] > 1 else "waiting in the inbox"
+    where_it_went = "waiting in the inbox" if is_new(result) else "updated in place"
     print(f"{sheet['name']} v{sheet['version']} — {where_it_went}")
     print(f"{desk_base(hostname, port)}")
     # The third line, only when there is something to read. A sent sheet
@@ -290,6 +293,55 @@ def cmd_present(args) -> int:
     if open_comments:
         print(f"{_count(open_comments, 'open comment')} on this sheet — run: desk feedback {source}")
     return 0
+
+
+def is_new(result: dict) -> bool:
+    """Whether what was published is a new sheet. A desk on another machine
+    may be from before it said so, when it counted every publish."""
+    return result.get("new", result["sheet"]["version"] == 1)
+
+
+def cmd_done(args) -> int:
+    """Say that the agent has finished with these sheets, on every desk they
+    are on, and go on past one that is on none. It never puts a file on the desk, brings one back from the trash,
+    or starts the server."""
+    host, _hostname, port = where()
+    base = desk_base(host, port)
+    if not port_open(host, port):
+        raise SystemExit(f"desk: not running on {host}:{port}, so nothing on it is being worked on")
+    failed = 0
+    for path in args.paths:
+        try:
+            [sheet, *_] = _post(base, "/api/done", {"path": feedback_path(path, args.directory)})["sheets"]
+        except SystemExit as exc:
+            print(exc, file=sys.stderr)
+            failed = 1
+            continue
+        print(f"{sheet['name']} v{sheet['version']} — ready for the user")
+        # What the user wrote while the agent was at work, which it has not read.
+        unread = sum(1 for c in sheet["comments"] if c["given_version"] is None and sheet["save"] in c["open_on"])
+        if unread:
+            print(f"{_count(unread, 'comment')} on it you have not read — run: desk feedback {sheet['source_path']}")
+    return failed
+
+
+def _post(base: str, path: str, payload: dict) -> dict:
+    """Ask the desk on this machine for something, or exit with its reason."""
+    request = urllib.request.Request(
+        base + path, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        text = exc.read().decode("utf-8", "replace")
+        try:
+            text = json.loads(text)["error"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise SystemExit(f"desk: {text}")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise SystemExit(f"desk: could not reach the desk at {base}: {exc}")
 
 
 # --- feedback ---------------------------------------------------------------
@@ -311,8 +363,12 @@ def cmd_feedback(args) -> int:
 
     `--wait` is the same report, later: it holds until the user presses the
     feedback button on a sheet in scope, then prints that sheet and exits.
-    Waiting reads and nothing else — it never writes, resolves, or removes a
-    comment, and nothing reaches the agent until the user asks.
+    Nothing reaches the agent until the user asks.
+
+    The desk is told which comments were printed, and nothing else is written:
+    until an agent has read a comment, no save can be an answer to it. With
+    `--all` the agent is looking round the desk rather than starting on it, and
+    with `--then` it has not read anything yet, so neither says so.
     """
     if isinstance(args.wait, str):
         # What follows a path here is how long, or a path too many.
@@ -330,14 +386,15 @@ def cmd_feedback(args) -> int:
             wait_scope = {"under": str(scope)}
         else:
             wait_scope = {}
-        sheet = wait_for_feedback(base, wait_scope, args.wait * 60)
-        if sheet is None:
+        asked = wait_for_feedback(base, wait_scope, args.wait * 60)
+        if asked is None:
             print(f"waited {_minutes(args.wait)} and nobody asked for feedback")
             return 0
-        sheets = [sheet]
+        # The user may have switched desks since this began to wait.
+        sheets, state["desk"] = [asked["sheet"]], asked["desk"]
 
+    sheets = [sheet for sheet in sheets if sheet["open_comments"]]
     report = [feedback_for(sheet) for sheet in sheets]
-    report = [r for r in report if r["comments"]]
     if args.json:
         payload = {"desk": state["desk"], "sheets": report}
         if scope is not None:
@@ -357,7 +414,17 @@ def cmd_feedback(args) -> int:
         env = {**os.environ, "DESK_SHEET": report[0]["source_path"], "DESK_DESK": state["desk"]}
         done = subprocess.run(args.then, shell=True, input=text + "\n", text=True, env=env)
         return done.returncode
-    print(text)
+    print(text, flush=True)
+    if not args.all:
+        for sheet, read in zip(sheets, report):
+            given = {
+                "desk": state["desk"], "sheet_id": sheet["id"],
+                "comment_ids": [c["id"] for c in read["comments"]],
+            }
+            try:
+                _post(base, "/api/feedback/given", given)
+            except SystemExit as exc:  # the report is printed, which is what was asked for
+                print(exc, file=sys.stderr)
     return 0
 
 
@@ -418,7 +485,8 @@ EXPORT_SCHEMA = 2
 
 def cmd_export(args) -> int:
     """Write the comments and retained versions of the sheets in scope to a
-    directory another agent can open without the desk.
+    directory another agent can open without the desk. The saves an agent made
+    on the way from one version to the next are left out, all but the latest.
 
     Every comment, open and resolved — resolved ones are the interesting
     half of a record of critique — with the version it was made on and the
@@ -460,7 +528,8 @@ def cmd_export(args) -> int:
         stem = Path(sheet["name"]).stem or "sheet"
         rel_dir = Path("sheets") / f"{index:02d}-{stem}"
         (out / rel_dir).mkdir(parents=True, exist_ok=True)
-        retained = {v["n"]: v for v in sheet.get("history", [])}
+        retained = {v["version"]: v for v in sheet["history"] if v["marked"] or v["n"] == sheet["save"]}
+        # By number, and every one a comment names whether or not it is here.
         named = {c["version"] for c in sheet["comments"]}
         named |= {c["resolved_version"] for c in sheet["comments"] if c.get("resolved_version")}
         versions = []
@@ -504,11 +573,11 @@ def cmd_export(args) -> int:
                         "resolved_version": c.get("resolved_version"),
                         "anchor": c["anchor"],
                         "in_file": c.get("in_file"),
-                        **where_on(c["anchor"], c.get("natural_size"), pages_of(sheet, c["version"])),
+                        **where_on(c["anchor"], c.get("natural_size"), pages_of(sheet, c["save"])),
                         "text": c["text"],
                         "created_at": c["created_at"],
                         "resolved_at": c["resolved_at"],
-                        "replies": list(c.get("replies") or []),
+                        "replies": [{k: v for k, v in r.items() if k != "save"} for r in c.get("replies") or []],
                     }
                     for c in sheet["comments"]
                 ],
@@ -525,7 +594,7 @@ def cmd_export(args) -> int:
 
 
 def fetch(url: str, dest: Path) -> None:
-    """The store's copy of one version, untouched, to a file."""
+    """The store's copy of one save, untouched, to a file."""
     try:
         with urllib.request.urlopen(url, timeout=30) as response, open(dest, "wb") as sink:
             shutil.copyfileobj(response, sink)
@@ -544,7 +613,9 @@ read.
 document — identified by its `source_path` on the machine it was made on (`origin` names that
 machine when it was not the exporting one). Each sheet has:
 
-- `versions` — every revision this export knows about, oldest first.
+- `versions` — every version this export knows about, by its number `n`: the
+  revisions the user marked, by commenting or by asking to keep one, and the
+  latest. What was saved between them is not here.
   `file` is the path of its bytes relative to this directory, exactly as the
   figure was published; `retained: false` with `file: null` means the desk
   no longer has that revision and only a comment still names it.
@@ -585,7 +656,7 @@ the desk and is not here.
 
 def wait_for_feedback(base: str, scope: dict, seconds: float) -> dict | None:
     """Hold until the user asks for feedback on a sheet in `scope`, for at
-    most `seconds`. The desk answers each poll within a minute, so this asks
+    most `seconds`, and return it with the desk it is on. The desk answers each poll within a minute, so this asks
     again until the deadline; a desk that stops mid-wait ends it, loudly."""
     deadline = time.monotonic() + seconds
     while True:
@@ -595,11 +666,11 @@ def wait_for_feedback(base: str, scope: dict, seconds: float) -> dict | None:
         query = urllib.parse.urlencode({**scope, "timeout": f"{min(remaining, 60):.3f}"})
         try:
             with urllib.request.urlopen(base + "/api/feedback/wait?" + query, timeout=90) as response:
-                sheet = json.load(response)["sheet"]
+                answer = json.load(response)
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise SystemExit(f"desk: stopped while waiting for feedback: {exc}")
-        if sheet is not None:
-            return sheet
+        if answer["sheet"] is not None:
+            return answer
 
 
 def minutes_or_path(value: str) -> float | str:
@@ -628,7 +699,7 @@ def feedback_path(path: str, directory: str | None) -> str:
 
 def feedback_for(sheet: dict) -> dict:
     """One sheet's open comments, each with where it is in every useful term."""
-    comments = [c for c in sheet.get("comments", []) if sheet["version"] in c["open_on"]]
+    comments = [c for c in sheet.get("comments", []) if sheet["save"] in c["open_on"]]
     return {
         "source_path": sheet["source_path"],
         "name": sheet["name"],
@@ -642,11 +713,11 @@ def feedback_for(sheet: dict) -> dict:
 
 
 def comment_for(sheet: dict, comment: dict) -> dict:
-    retained = comment["version"] in sheet["versions"]
-    earlier = retained and comment["version"] != sheet["version"]
-    then = where_on(comment["anchor"], comment.get("natural_size"), pages_of(sheet, comment["version"]))
+    retained = comment["save"] in sheet["saves"]
+    earlier = retained and comment["save"] != sheet["save"]
+    then = where_on(comment["anchor"], comment.get("natural_size"), pages_of(sheet, comment["save"]))
     # A box on a PDF is where its page is now, and nowhere if that is gone.
-    anchor = (comment.get("moved") or {}).get(str(sheet["version"]), comment["anchor"])
+    anchor = (comment.get("moved") or {}).get(str(sheet["save"]), comment["anchor"])
     now = where_on(anchor, sheet.get("natural_size"), sheet.get("pages"))
     if anchor is None and comment["anchor"] is not None:
         now["location"] = "a page no longer in it"
@@ -669,9 +740,9 @@ def comment_for(sheet: dict, comment: dict) -> dict:
     }
 
 
-def pages_of(sheet: dict, version: int) -> list[dict] | None:
-    """The pages of one retained version of a PDF."""
-    return next((v.get("pages") for v in sheet.get("history", []) if v["n"] == version), None)
+def pages_of(sheet: dict, save: int) -> list[dict] | None:
+    """The pages of one retained save of a PDF."""
+    return next((v.get("pages") for v in sheet.get("history", []) if v["n"] == save), None)
 
 
 def where_on(anchor, size, pages) -> dict:
@@ -911,7 +982,7 @@ def cmd_answer(args) -> int:
             "comment_id": comment["id"],
             "author": "agent",
             "text": text,
-            "version": sheet["version"],
+            "save": sheet["save"],
         }
     ).encode()
     request = urllib.request.Request(
@@ -1056,6 +1127,16 @@ def main(argv=None) -> int:
         help="the directory to resolve a relative path from (default: $DESK_CWD, then the cwd)",
     )
     answer.set_defaults(func=cmd_answer)
+
+    done = sub.add_parser("done", help="say that you have finished working on a sheet, so the user can look")
+    done.add_argument("paths", nargs="+", metavar="path", help="the sheet's figure")
+    done.add_argument(
+        "--in",
+        dest="directory",
+        default=None,
+        help="the directory to resolve a relative path from (default: $DESK_CWD, then the cwd)",
+    )
+    done.set_defaults(func=cmd_done)
 
     sub.add_parser("status", help="report where the desk is and what is on it").set_defaults(func=cmd_status)
 

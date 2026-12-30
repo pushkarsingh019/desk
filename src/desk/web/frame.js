@@ -16,7 +16,7 @@
 
   // --- the reader's place -------------------------------------------------
 
-  /* A new version is a new page in the same frame, and a page starts at the
+  /* A new save is a new page in the same frame, and a page starts at the
      top. The frame's name is what outlives the page in it. */
   const last = /^desk:(\d+)$/.exec(window.name);
   let putBack = null; // where that left it, which is no move of the reader's

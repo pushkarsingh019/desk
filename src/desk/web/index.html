@@ -26,7 +26,7 @@
     <div id="surface">
       <!-- The desk itself: a real, bounded slab that pans and zooms with the
            sheets, because it is a child of the same transformed element. -->
-      <div id="desktop"><div id="grain"></div><div id="lamp"></div></div>
+      <div id="desktop"><div id="grain"></div><div id="light"></div></div>
     </div>
   </div>
 </div>
@@ -72,10 +72,11 @@
     <div id="fullscreen-pins"></div>
   </div>
   <div id="fullscreen-bar">
+    <button id="fullscreen-work" title="Nobody working on this? Click to lift the pencil" hidden><span id="fullscreen-work-words"></span></button>
     <span id="fullscreen-name"></span>
     <span id="fullscreen-pins-sheet" title="Comments on this sheet"></span>
     <select id="fullscreen-version" aria-label="Version"></select>
-    <button id="fullscreen-new-version" title="Copy this into a fresh version, and leave the comments on rectangles on this one">start new version</button>
+    <button id="fullscreen-keep">keep</button>
     <button id="fullscreen-comment" title="Comment (c)">comment</button>
     <button id="fullscreen-feedback" title="Ask the agent to read the comments on this sheet" hidden>feedback</button>
     <button id="fullscreen-download" title="Download the file as it was published">download</button>
@@ -107,77 +108,17 @@
      live, still and cold when it drops. `aria-live` carries the same fact in
      words for anything that cannot see steam. -->
 <div id="mug" title="Connected">
-  <div id="mug-shadow"></div>
-  <!-- The cup is a photograph masked to its rim; see web/ASSETS.md. Drawn
-       gradients could not make a convincing crema at this size. -->
-  <div id="mug-body"><i id="mug-skin"></i></div>
-  <div id="mug-handle"></div>
+  <i id="mug-alarm"></i>
+  <div id="mug-cup"></div>
+  <i id="mug-skin"></i>
   <svg id="steam" viewBox="0 0 120 170" aria-hidden="true">
     <path d="M40 165 C24 128 56 118 40 82 C28 54 48 36 42 8"/>
     <path d="M60 165 C44 126 76 116 60 78 C48 50 68 32 62 4"/>
     <path d="M80 165 C64 128 96 118 80 82 C68 54 88 36 82 8"/>
   </svg>
 </div>
-<svg id="plant-defs" aria-hidden="true">
-  <defs>
-    <!-- One monstera leaf, base at the origin, tip pointing north. Every leaf
-         on the page is this group rotated about its own pot. The blade takes
-         `fill: inherit`, so each <use> chooses its own green; the venation is
-         translucent black, which reads on every green a skin can pick. -->
-    <g id="leaf">
-      <path fill="inherit" stroke="rgba(0, 0, 0, .18)" stroke-width="1.5"
-        d="M0 0 C-10 -16 -26 -24 -36 -38 L-20 -42 L-36 -50
-           C-44 -62 -44 -80 -36 -94 L-22 -90 L-32 -102 C-22 -114 -10 -118 0 -118
-           C10 -118 22 -114 32 -102 L22 -90 L36 -94 C44 -80 44 -62 36 -50
-           L20 -42 L36 -38 C26 -24 10 -16 0 0 Z"/>
-      <path fill="none" stroke="rgba(0, 0, 0, .20)" stroke-width="2.4" stroke-linecap="round"
-        d="M0 -10 L0 -104
-           M0 -30 L-23 -44 M0 -30 L23 -44
-           M0 -56 L-27 -70 M0 -56 L27 -70
-           M0 -80 L-22 -92 M0 -80 L22 -92"/>
-      <path fill="none" stroke="rgba(255, 255, 255, .12)" stroke-width="1.2" stroke-linecap="round"
-        d="M-2 -12 L-2 -102"/>
-    </g>
-  </defs>
-</svg>
-
-<div id="plant-a" class="plant" aria-hidden="true">
-  <svg viewBox="0 0 260 260">
-    <ellipse class="plant-shadow" cx="142" cy="152" rx="74" ry="64"/>
-    <g class="leaf-back">
-      <use href="#leaf" transform="translate(130 140) rotate(-150) scale(.86)"/>
-      <use href="#leaf" transform="translate(130 140) rotate(158) scale(.92)"/>
-      <use href="#leaf" transform="translate(130 140) rotate(-104) scale(.78)"/>
-    </g>
-    <circle class="pot" cx="130" cy="140" r="46"/>
-    <circle class="pot-lip" cx="130" cy="140" r="41"/>
-    <circle class="soil" cx="130" cy="140" r="36"/>
-    <g class="leaf-front">
-      <use href="#leaf" transform="translate(130 140) rotate(-38) scale(1)"/>
-      <use class="deep" href="#leaf" transform="translate(130 140) rotate(24) scale(.94)"/>
-      <use href="#leaf" transform="translate(130 140) rotate(84) scale(.82)"/>
-      <use class="deep" href="#leaf" transform="translate(130 140) rotate(-76) scale(.7)"/>
-    </g>
-  </svg>
-</div>
-
-<div id="plant-b" class="plant" aria-hidden="true">
-  <svg viewBox="0 0 180 180">
-    <ellipse class="plant-shadow" cx="98" cy="104" rx="50" ry="43"/>
-    <g class="leaf-back">
-      <use href="#leaf" transform="translate(90 96) rotate(168) scale(.56)"/>
-      <use href="#leaf" transform="translate(90 96) rotate(-134) scale(.5)"/>
-    </g>
-    <circle class="pot" cx="90" cy="96" r="30"/>
-    <circle class="pot-lip" cx="90" cy="96" r="26.5"/>
-    <circle class="soil" cx="90" cy="96" r="23"/>
-    <g class="leaf-front">
-      <use href="#leaf" transform="translate(90 96) rotate(-28) scale(.62)"/>
-      <use class="deep" href="#leaf" transform="translate(90 96) rotate(40) scale(.54)"/>
-      <use href="#leaf" transform="translate(90 96) rotate(-88) scale(.46)"/>
-    </g>
-  </svg>
-</div>
+<div id="plant-a" class="plant" aria-hidden="true"></div>
+<div id="plant-b" class="plant" aria-hidden="true"></div>
 
 <span id="connection" role="status" aria-live="polite" class="sr-only">Connected</span>
 

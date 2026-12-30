@@ -1,26 +1,25 @@
-# Third-party assets
+# The desk's pictures
 
-The desk is otherwise drawn entirely in CSS and inline SVG. This directory
-holds the exceptions, and this file is why they are allowed to be here.
+The wood, the plants and the coffee are photographs, or renders of real models
+taken from directly above. This file says where each came from and why it may
+be here. All of it is CC0 or public domain: no attribution is required and
+there is no share-alike obligation. The credits are courtesy.
 
-## `latte.png`
+| File | What it is | Made from |
+| --- | --- | --- |
+| `oak.webp` | the whole desktop, once: eight boards | Poly Haven veneers, CC0: [silver_oak_veneer_02](https://polyhaven.com/a/silver_oak_veneer_02), [oak_veneer_04](https://polyhaven.com/a/oak_veneer_04), [oak_veneer_05](https://polyhaven.com/a/oak_veneer_05) |
+| `walnut.webp` | the same, for `night` | Poly Haven veneers, CC0: [walnut_veneer](https://polyhaven.com/a/walnut_veneer), [walnut_veneer_02](https://polyhaven.com/a/walnut_veneer_02), [european_walnut_veneer_04](https://polyhaven.com/a/european_walnut_veneer_04), [rosewood_veneer_02](https://polyhaven.com/a/rosewood_veneer_02) |
+| `oak-fine.webp`, `walnut-fine.webp` | a seamless tile of pores and fibre, 512 units wide | [white_oak_veneer](https://polyhaven.com/a/white_oak_veneer) and [black_walnut_veneer_03](https://polyhaven.com/a/black_walnut_veneer_03), Poly Haven, CC0 |
+| `floor-day.webp` | the café floor, out of focus | [granite_tile_04](https://polyhaven.com/a/granite_tile_04), Poly Haven, CC0 |
+| `plant-a-day.webp`, `plant-a-night.webp` | the plant in the far corner | [Potted Plant 02](https://polyhaven.com/a/potted_plant_02), Poly Haven, CC0 |
+| `plant-b-day.webp` | the small one by the inbox | [Potted Plant 04](https://polyhaven.com/a/potted_plant_04), Poly Haven, CC0 |
+| `mug-day.webp`, `mug-night.webp` | the coffee, which is also the connection indicator | a cup modelled for the desk, and [Cappuchino latte art.jpg](https://commons.wikimedia.org/wiki/File:Cappuchino_latte_art.jpg) by Blanka Novotná, Wikimedia Commons, public domain |
 
-A cup of coffee photographed from directly above, used as the desk's coffee —
-which is also the desk's connection indicator. Drawn CSS gradients could not
-make a convincing crema or latte art at this size, so this is a real photograph.
+The plants and the cup were rendered in Blender (Cycles) with a camera looking
+straight down and one light from the upper left: a big soft window for `day`, a
+small warm lamp for `night`. A new prop has to be lit the same way or it will
+look pasted on. Each picture carries its own shadow in its alpha, so CSS adds
+none, and is about twice as many pixels as it is shown at.
 
-- **Source:** [Cappuchino latte art.jpg](https://commons.wikimedia.org/wiki/File:Cappuchino_latte_art.jpg),
-  Wikimedia Commons
-- **Author:** Blanka Novotná
-- **Licence:** Public domain — no attribution required and no share-alike
-  obligation, which is why this file was chosen over several better-composed
-  CC BY-SA candidates. The credit above is courtesy, not a condition.
-- **Processing:** the blue table it was shot on was removed by masking to the
-  cup's rim circle, fitted radially at centre (443, 490) radius 361 in the
-  960px source. Downscaled to 320px and quantised to 192 colours with alpha,
-  which is 31 KB against 172 KB for the same image as full-colour PNG and is
-  indistinguishable at the size it is drawn.
-
-The photograph's own handle is clipped by the edge of the source frame, so it
-was discarded; the handle on the desk is drawn in CSS and tinted to the rim
-tones sampled from this file.
+They are served with an hour's caching, unlike the code. To change one so that
+it is seen at once, give it a new name.

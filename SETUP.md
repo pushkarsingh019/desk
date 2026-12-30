@@ -135,12 +135,17 @@ Tell them, in this order:
    the directory the agent is working in; `--all` is the whole desk. From a
    shell that is `desk feedback [path] [--all] [--json]`. They resolve a comment when it is dealt with;
    the agent never does. A comment that starts with `#question` is a question:
-   it stays open across new versions, and the agent answers it in a thread
+   it stays open however the figure changes, and the agent answers it in a thread
    under the pin with `desk answer` rather than changing the code.
 3b. That the sheet has a **feedback** button: after `/desk`, the agent waits
    for it, and pressing it starts the agent on the comments. If no agent is
    waiting the button copies the command instead, to paste in the chat. In
    pi this needs the extension the installer links (`desk: pi ext ->`).
+3c. That a pencil writing on a sheet's margin means an agent is working on it,
+   and that it takes no comments until the pencil goes. Clicking the pencil in
+   the enlarged sheet's bar sends it away. Version numbers are theirs:
+   once they have commented on what they see, or pressed **keep**, the next save
+   starts the next number, and it stays there however many saves follow.
 4. That `/desk <path> --to <machine>` puts a figure on someone else's desk,
    if they run one on the tailnet — and that this machine's tailnet name is
    what they would type to send one back.

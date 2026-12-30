@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from desk import layout as layout_model
 from desk import render
-from desk.store import CommentError, PublishError, Store, is_under
+from desk.store import WORKING_FOR, CommentError, PublishError, Store, canonical_source_path, is_under
 from desk.watcher import DEFAULT_DEBOUNCE, DEFAULT_POLL_INTERVAL, Watcher
 
 WEB_ROOT = Path(__file__).resolve().parent / "web"
@@ -60,6 +60,7 @@ STATIC_TYPES = {
     ".css": "text/css; charset=utf-8",
     ".svg": "image/svg+xml",
     ".png": "image/png",
+    ".webp": "image/webp",
     ".ico": "image/x-icon",
 }
 
@@ -130,11 +131,11 @@ class Desk:
     desk — needs to hear about it.
     """
 
-    def __init__(self, name: str, root: Path, emit):
+    def __init__(self, name: str, root: Path, emit, working_for: float = WORKING_FOR):
         self.name = name
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
-        self.store = Store(self.root)
+        self.store = Store(self.root, working_for)
         self._pdf_cache: dict[tuple[str, int], bytes] = {}
         self._pdf_lock = threading.Lock()
         self.layout_path = self.root / "layout.json"
@@ -187,14 +188,11 @@ class Desk:
 
     # -- publishing -------------------------------------------------------
 
-    def publish(self, source_path: str) -> dict:
-        sheet = self.store.publish(source_path)
-        return self._land(sheet)
+    def publish(self, source_path: str) -> tuple[dict, bool]:
+        """The sheet, and whether it is new to the desk."""
+        return self._land(self.store.publish(source_path))
 
-    def start_version(self, sheet_id, version) -> dict:
-        return self._land(self.store.start_version(sheet_id, version))
-
-    def receive(self, origin, source_path, data: bytes) -> dict:
+    def receive(self, origin, source_path, data: bytes) -> tuple[dict, bool]:
         """A file sent from another machine. Lands like any other publish."""
         sheet = self.store.receive(origin, source_path, data)
         return self._land(sheet)
@@ -204,7 +202,44 @@ class Desk:
         if sheet is not None:
             self._land(sheet)
 
-    def _land(self, sheet: dict) -> dict:
+    def keep(self, sheet_id, save) -> dict:
+        return self._changed(self.store.keep(sheet_id, save))
+
+    def give(self, sheet_id, comment_ids) -> dict:
+        """An agent has read these comments. What was already saved by then is
+        no answer to them, so it is taken in first."""
+        newer = self._newer(sheet_id)
+        if newer is not None:
+            self._land(newer)
+        return self._changed(self.store.give(sheet_id, comment_ids))
+
+    def done(self, sheet_id) -> dict:
+        """The sheet is ready for the user, with whatever was saved last."""
+        newer = self._newer(sheet_id)
+        sheet = self.store.done(sheet_id)
+        return self._changed(sheet) if newer is None else self._land(newer)[0]
+
+    def _newer(self, sheet_id) -> dict | None:
+        """Take in what a sheet's file has that the desk does not: an agent
+        speaks the moment its script ends, which is before the watcher has seen
+        what the script wrote."""
+        sheet = self.store.get(sheet_id) if isinstance(sheet_id, str) else None
+        return self.store.ingest_change(sheet["source_path"]) if sheet and sheet["origin"] is None else None
+
+    def sheet_at(self, source_path: str) -> dict | None:
+        """The live sheet published here from a path."""
+        return next(
+            (s for s in self.store.live_sheets() if s["source_path"] == source_path and s["origin"] is None), None
+        )
+
+    def _changed(self, sheet: dict) -> dict:
+        """A sheet's record changed and its picture did not: the event carries
+        the sheet and no layout, so nothing on any desk can move."""
+        with self._told(sheet["id"]) as payload:
+            self.emit({"type": "sheet.changed", "sheet": payload})
+        return payload
+
+    def _land(self, sheet: dict) -> tuple[dict, bool]:
         """Give a freshly published sheet a home and tell the page about it.
 
         Whether the page has to add the sheet or swap its image in place is a
@@ -219,7 +254,7 @@ class Desk:
                 self._save_layout()
         with self._told(sheet["id"]) as payload:
             if known:
-                self.emit({"type": "sheet.version", "sheet": payload})
+                self.emit({"type": "sheet.saved", "sheet": payload})
             else:
                 self.emit(
                     {
@@ -229,7 +264,7 @@ class Desk:
                         "geometry": self.geometry_json(),
                     }
                 )
-        return payload
+        return payload, not known
 
     # -- trash ------------------------------------------------------------
 
@@ -302,30 +337,24 @@ class Desk:
     # -- comments ---------------------------------------------------------
 
     def comment(self, op, params: dict) -> dict:
-        """Add, reply to, resolve, or remove a comment on one sheet.
-
-        A comment is a record on the sheet, not layout: the event that goes
-        out carries the sheet and nothing else, so every open page redraws
-        its pins and nothing on any desk can move.
-        """
+        """Add, reply to, resolve, or remove a comment on one sheet. `save` is
+        the one that was on screen."""
         if op == "add":
             sheet = self.store.add_comment(
-                params.get("sheet_id"), params.get("anchor"), params.get("text"), params.get("version")
+                params.get("sheet_id"), params.get("anchor"), params.get("text"), params.get("save")
             )
         elif op == "reply":
             sheet = self.store.reply_to_comment(
                 params.get("sheet_id"), params.get("comment_id"), params.get("author"), params.get("text"),
-                params.get("version"),
+                params.get("save"),
             )
         elif op == "resolve":
-            sheet = self.store.resolve_comment(params.get("sheet_id"), params.get("comment_id"), params.get("version"))
+            sheet = self.store.resolve_comment(params.get("sheet_id"), params.get("comment_id"), params.get("save"))
         elif op == "remove":
             sheet = self.store.remove_comment(params.get("sheet_id"), params.get("comment_id"))
         else:
             raise BadRequest(f"comments needs an op of add, reply, resolve or remove, not {op!r}")
-        with self._told(sheet["id"]) as payload:
-            self.emit({"type": "sheet.changed", "sheet": payload})
-        return payload
+        return self._changed(sheet)
 
     @contextmanager
     def _told(self, sheet_id: str):
@@ -387,8 +416,9 @@ class Desk:
     # -- reading ----------------------------------------------------------
 
     def sheet_json(self, sheet: dict) -> dict:
-        versions = [v["n"] for v in sheet["versions"]]
-        latest = versions[-1]
+        saves = [v["n"] for v in sheet["versions"]]
+        latest = saves[-1]
+        held = self.store.held(sheet)
         content = f"/api/content/{quote(self.name, safe='')}/{sheet['id']}"
         comments = [self.comment_json(sheet, comment) for comment in sheet["comments"]]
         return {
@@ -397,8 +427,13 @@ class Desk:
             "origin": sheet.get("origin"),
             "name": Path(sheet["source_path"]).name,
             "kind": sheet["kind"],
-            "version": latest,
-            "versions": versions,
+            # What the user knows it by. It moves on only from a save the user
+            # has marked, however many an agent makes.
+            "version": self.store.number_of(sheet, latest),
+            # What everything else goes by, here and in `open_on` and `moved`.
+            "save": latest,
+            "saves": saves,
+            "working": self.store.working(sheet),
             # Names the desk as well as the sheet: sheet ids are per desk, and
             # a versioned URL is cached forever, so the same path on two desks
             # must never share one.
@@ -406,13 +441,14 @@ class Desk:
             # The same bytes, served as a file: the store's copy, exactly as
             # it was published, under the name it was published from.
             "download_url": f"{content}/{latest}?download",
-            # One record per retained version, for `desk export` and for
-            # looking back: what the store knows about each, and where its
-            # bytes are. `versions` keeps its shape, a list of numbers, for
-            # everything that reads it.
+            # One record per retained save, for `desk export` and for looking
+            # back: what the store knows about each, and where its bytes are.
             "history": [
                 {
                     "n": v["n"],
+                    "version": self.store.number_of(sheet, v["n"]),
+                    "marked": v["n"] in sheet["marked"],
+                    "kept": v["n"] in held,
                     "kind": Path(v["file"]).suffix.lstrip("."),
                     "natural_size": self.store.natural_size(sheet["id"], v["n"]),
                     "pages": self.store.pages(sheet["id"], v["n"]),
@@ -435,18 +471,26 @@ class Desk:
             # An animated SVG cannot be stood in for by a picture of itself.
             "moves": self.store.moves(sheet["id"], latest),
             "comments": comments,
-            # What is still waiting on the latest version.
+            # What is still waiting on the latest save.
             "open_comments": sum(1 for c in comments if latest in c["open_on"]),
         }
 
     def comment_json(self, sheet: dict, comment: dict) -> dict:
         """One comment as the page and the `desk` command see it: the record,
-        the versions it counts on, and what the version it was made on says
-        about where it is — None once that is evicted."""
+        the saves it counts on, and what the save it was made on says about
+        where it is — None once that is evicted."""
+        def number(n):
+            return n and self.store.number_of(sheet, n)
+
         made_on, latest = comment["version"], sheet["versions"][-1]["n"]
         moved = self.store.moved(sheet, comment)
         return {
             **comment,
+            "save": made_on,
+            "version": number(made_on),
+            "resolved_version": number(comment["resolved_version"]),
+            "given_version": number(comment["given_version"]),
+            "replies": [{**r, "save": r["version"], "version": number(r["version"])} for r in comment["replies"]],
             "open_on": self.store.open_on(sheet, comment),
             "natural_size": self.store.natural_size(sheet["id"], made_on),
             "in_file": self.store.in_file(sheet["id"], made_on, comment["anchor"], made_on),
@@ -561,8 +605,10 @@ class Desks:
         data_dir: Path,
         debounce: float = DEFAULT_DEBOUNCE,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
+        working_for: float = WORKING_FOR,
     ):
         self.data_dir = Path(data_dir)
+        self._working_for = working_for
         self.desks_dir = self.data_dir / "desks"
         self.current_path = self.data_dir / "current.json"
         self.desks_dir.mkdir(parents=True, exist_ok=True)
@@ -576,9 +622,11 @@ class Desks:
         self._desks: dict[str, Desk] = {}
         for entry in sorted(self.desks_dir.iterdir()):
             if entry.is_dir() and DESK_NAME.match(entry.name):
-                self._desks[entry.name] = Desk(entry.name, entry, self._emit)
+                self._desks[entry.name] = Desk(entry.name, entry, self._emit, working_for)
         if not self._desks:
-            self._desks[DEFAULT_DESK] = Desk(DEFAULT_DESK, self.desks_dir / DEFAULT_DESK, self._emit)
+            self._desks[DEFAULT_DESK] = Desk(
+                DEFAULT_DESK, self.desks_dir / DEFAULT_DESK, self._emit, working_for
+            )
         self.current_name = self._load_current()
         self.watcher = Watcher(
             self._watched_paths,
@@ -635,7 +683,7 @@ class Desks:
         with self._lock:
             if name in self._desks:
                 raise BadRequest(f"there is already a desk called {name!r}")
-            self._desks[name] = Desk(name, self.desks_dir / name, self._emit)
+            self._desks[name] = Desk(name, self.desks_dir / name, self._emit, self._working_for)
         return self.switch(name)
 
     def switch(self, name) -> dict:
@@ -698,6 +746,21 @@ class Desks:
         for desk in desks:
             if source_path in desk.store.watched_paths():
                 desk._on_source_changed(source_path)
+
+    def done(self, path) -> list[dict]:
+        """An agent has finished with a file. It is a sheet on every desk it
+        was put on, whichever of them is out."""
+        if not isinstance(path, str) or not os.path.isabs(path):
+            raise BadRequest(f"done needs a sheet_id or an absolute path, not {path!r}")
+        source_path = str(canonical_source_path(Path(os.path.realpath(path))))
+        with self._lock:
+            # The one that is out first, which is the one the user is looking at.
+            desks = sorted(self._desks.values(), key=lambda desk: desk is not self.current)
+        found = [(desk, desk.sheet_at(source_path)) for desk in desks]
+        sheets = [desk.done(sheet["id"]) for desk, sheet in found if sheet]
+        if not sheets:
+            raise BadRequest(f"{source_path} is not a sheet on any desk, or is in the trash")
+        return sheets
 
     # -- reading ----------------------------------------------------------
 
@@ -928,10 +991,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self._restore(body)
             if path == "/api/clear":
                 return self._json(200, {"trashed": self.desk.clear()})
-            if path == "/api/version":
-                return self._json(200, {"sheet": self.desk.start_version(body.get("sheet_id"), body.get("version"))})
+            if path == "/api/keep":
+                return self._json(200, {"sheet": self.desk.keep(body.get("sheet_id"), body.get("save"))})
+            if path == "/api/done":
+                if "sheet_id" in body:
+                    return self._json(200, {"sheets": [self.desk.done(body["sheet_id"])]})
+                return self._json(200, {"sheets": self.desks.done(body.get("path"))})
             if path == "/api/comments":
                 return self._json(200, {"sheet": self.desk.comment(body.get("op"), body)})
+            if path == "/api/feedback/given":
+                # By name: an agent may have waited while the user switched desks.
+                try:
+                    desk = self.desks.get(body["desk"]) if "desk" in body else self.desk
+                except (KeyError, TypeError):
+                    raise BadRequest(f"there is no desk called {body['desk']!r}") from None
+                sheet = desk.give(body.get("sheet_id"), body.get("comment_ids"))
+                return self._json(200, {"sheet": sheet})
             if path == "/api/feedback":
                 return self._json(200, self.desk.request_feedback(body.get("sheet_id")))
             if path == "/api/desks":
@@ -958,12 +1033,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, f"publish needs a source_path, not {source_path!r}")
         try:
             if "content" in body:
-                sheet = self.desk.receive(body.get("origin"), source_path, _bytes(body, "content"))
+                sheet, new = self.desk.receive(body.get("origin"), source_path, _bytes(body, "content"))
             else:
-                sheet = self.desk.publish(source_path)
+                sheet, new = self.desk.publish(source_path)
         except PublishError as exc:
             return self._error(400, str(exc))
-        return self._json(200, {"sheet": sheet, "desk_url": self.server.desk_url})
+        return self._json(200, {"sheet": sheet, "new": new, "desk_url": self.server.desk_url})
 
     def _layout(self, body: dict):
         op = body.get("op")
@@ -997,7 +1072,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, ops[op](body.get("name")))
 
     def _content(self, path: str, query: dict):
-        # /api/content/<desk>/<sheet id>[/<version>][?download | ?words | ?page=<n>[&part=<pixels>]]
+        # /api/content/<desk>/<sheet id>[/<save>][?download | ?words | ?page=<n>[&part=<pixels>]]
         parts = [part for part in path[len("/api/content/") :].split("/") if part]
         if len(parts) < 2:
             return self._error(404, "no content for that sheet")
@@ -1007,7 +1082,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 version = int(parts[2])
             except ValueError:
-                return self._error(404, f"sheet {sheet_id!r} has no version {parts[2]!r}")
+                return self._error(404, f"sheet {sheet_id!r} has no save {parts[2]!r}")
         page = query.get("page", ["1"])[0]
         if not page.isdecimal():
             return self._error(404, f"sheet {sheet_id!r} has no page {page!r}")
@@ -1034,8 +1109,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(415, f"sheet {sheet_id!r} could not be rendered: {exc}")
         except ValueError as exc:
             return self._error(400, str(exc))
-        # A named version's content never changes, so it may be cached hard: a
-        # new version arrives at a new URL. The unversioned URL follows the
+        # A named save's content never changes, so it may be cached hard: a new
+        # save arrives at a new URL. The URL that names none follows the
         # sheet, so caching it would freeze a sheet on an old picture forever. A
         # part is of one moment's view, and is not worth the room.
         lasting = version is not None and part is None
@@ -1056,9 +1131,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, f"timeout must be seconds, not {query['timeout'][0]!r}")
         timeout = max(0.0, min(timeout, WAIT_TIMEOUT))
         # The desk that was current when the wait began: switching desks
-        # moves where the next sheet lands, not what an agent is waiting on.
-        sheet = self.desk.wait_for_feedback(scope, timeout)
-        return self._json(200, {"sheet": sheet})
+        # moves where the next sheet lands, not what an agent is waiting on. It
+        # is named, since the next wait may begin on another.
+        desk = self.desk
+        return self._json(200, {"sheet": desk.wait_for_feedback(scope, timeout), "desk": desk.name})
 
     def _events(self):
         q = self.desks.bus.subscribe()
@@ -1099,7 +1175,10 @@ class Handler(BaseHTTPRequestHandler):
                 body = asset.read()
         except OSError:
             return self._error(404, "file not found")
-        self._send(200, body, STATIC_TYPES[target.suffix.lower()])
+        # The desk's own pictures are kept a while, so that a page that reloads
+        # does not show bare wood first. Code never is.
+        keep = {"Cache-Control": "max-age=3600"} if target.suffix.lower() == ".webp" else None
+        self._send(200, body, STATIC_TYPES[target.suffix.lower()], keep)
 
 
 class DeskServer(ThreadingHTTPServer):
@@ -1286,7 +1365,8 @@ def build() -> tuple[DeskServer, str]:
     debounce = float(os.environ.get("DESK_DEBOUNCE") or DEFAULT_DEBOUNCE)
     poll = float(os.environ.get("DESK_POLL_INTERVAL") or DEFAULT_POLL_INTERVAL)
     bind, hostname = resolve_host()
-    desks = Desks(data_dir, debounce=debounce, poll_interval=poll)
+    working_for = float(os.environ.get("DESK_WORKING_FOR") or WORKING_FOR)
+    desks = Desks(data_dir, debounce=debounce, poll_interval=poll, working_for=working_for)
     url = f"http://{hostname}:{port}"
     return DeskServer((bind, port), desks, url), url
 

@@ -8,7 +8,7 @@
  * from the server's `geometry` block rather than being worked out twice.
  *
  * The one invariant worth stating here: an update must never move anything.
- * `sheet.version` events take the swapInPlace path, which touches an element's
+ * `sheet.saved` events take the swapInPlace path, which touches an element's
  * src and nothing else. They never re-render and never touch the layout.
  */
 
@@ -52,7 +52,6 @@ const $ = (id) => document.getElementById(id);
 const viewportEl = $('viewport');
 const surface = $('surface');
 const desktop = $('desktop');
-const grain = $('grain');
 const mug = $('mug');
 const skinBtn = $('btn-skin');
 const inboxItems = $('inbox-items');
@@ -92,6 +91,16 @@ function adoptGeometry(geometry) {
 
 function indexSheets() {
   sheetsById = new Map(state.sheets.map((s) => [s.id, s]));
+}
+
+/** Take a sheet as the desk last described it. */
+function adopt(sheet) {
+  clockWork(sheet);
+  if (sheetsById.has(sheet.id)) Object.assign(sheetsById.get(sheet.id), sheet);
+  else {
+    state.sheets.push(sheet);
+    indexSheets();
+  }
 }
 
 // --- api ------------------------------------------------------------------
@@ -152,10 +161,14 @@ async function refresh() {
   // A different desk than the one on screen: take its own viewport, not the
   // pan the user made on the last one.
   if (state.desk && fresh.desk !== state.desk) viewTouched = false;
-  // Versions that came while nobody could say so come up as they would have.
+  // What was saved while nobody could say so comes up as it would have.
   const up = sheetsById.get(fullscreenId);
-  const newer = up && fresh.sheets.find((s) => s.id === up.id && s.version !== up.version);
+  const newer = up && fresh.sheets.find((s) => s.id === up.id && s.save !== up.save);
   if (newer) swapInPlace(newer);
+  for (const sheet of fresh.sheets) {
+    clockWork(sheet);
+    disarm(sheet);
+  }
   state = fresh;
   indexSheets();
   renderDesks();
@@ -215,48 +228,6 @@ $('btn-remove-desk').addEventListener('click', () => {
 desktop.style.width = DESK.w + 'px';
 desktop.style.height = DESK.h + 'px';
 
-/* Fibre, drawn once into a data URL. Each band is a stripe running along the
-   grain whose phase is warped by a slow function of x; integer frequencies in
-   both axes mean the plate tiles seamlessly. A photographed walnut texture
-   would look better and would also be the first binary asset in a repo whose
-   whole premise is static, buildless serving. This costs about 10ms.
-
-   The plate carries alpha only and is used as a MASK, not as an image, so one
-   plate serves oak and walnut alike: the skin supplies the colour. */
-function grainPlate(size) {
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = size;
-  const ctx = canvas.getContext('2d');
-  const image = ctx.createImageData(size, size);
-  const px = image.data;
-  const bands = [
-    { along: 9, across: 1, warp: 2.2, a: 0.42 },
-    { along: 19, across: 2, warp: 1.6, a: 0.28 },
-    { along: 43, across: 1, warp: 1.1, a: 0.18 },
-    { along: 83, across: 3, warp: 0.7, a: 0.10 },
-  ];
-  const TAU = Math.PI * 2;
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      let v = 0;
-      for (const b of bands) {
-        v += b.a * Math.sin(TAU * b.along * y / size + b.warp * Math.sin(TAU * b.across * x / size));
-      }
-      let t = Math.min(1, Math.max(0, v * 0.5 + 0.5));
-      t = Math.pow(t, 1.6) + (Math.random() - 0.5) * 0.06;
-      const i = (y * size + x) * 4;
-      px[i] = 0;
-      px[i + 1] = 0;
-      px[i + 2] = 0;
-      px[i + 3] = Math.min(255, Math.max(0, t * 70));
-    }
-  }
-  ctx.putImageData(image, 0, 0);
-  return canvas.toDataURL('image/png');
-}
-
-document.documentElement.style.setProperty('--grain-plate', 'url(' + grainPlate(512) + ')');
-
 // --- which desk you are sitting at ---------------------------------------
 
 /* Two materials over one structure. A skin sets colours and which props are
@@ -283,6 +254,22 @@ function cycleSkin() {
 // the button's label and the document agree.
 applySkin(document.documentElement.dataset.skin);
 skinBtn.addEventListener('click', cycleSkin);
+
+/* Every skin's pictures, held once the page is up. The cup is how the desk
+   says it has lost its server, so it cannot be something that has to be
+   fetched from there when the look is changed. */
+const pictures = [];
+window.addEventListener('load', () => {
+  for (const sheet of document.styleSheets) {
+    for (const rule of sheet.cssRules) {
+      for (const [, url] of rule.cssText.matchAll(/url\(["']?(\/[\w-]+\.webp)/g)) {
+        const picture = new Image();
+        picture.src = url;
+        pictures.push(picture);
+      }
+    }
+  }
+});
 
 /** The region the view may explore: the slab, plus anything a previous,
  *  unbounded desk left outside it. Legacy sheets stay reachable, and — this is
@@ -355,8 +342,7 @@ function applyView() {
   deskLayer.show(view);
   zoomReadout.textContent = Math.round(view.scale * 100) + '%';
   // Leaning in past 2x, the wood is only being magnified into mush, and the
-  // figure is what you came for. Cross-fading it out caps the cost of the
-  // grain plate at exactly the zoom levels where it would be paid.
+  // figure is what you came for, so the fine grain fades out.
   document.body.classList.toggle('zoomed-in', view.scale > GRAIN_FADE_SCALE);
 }
 
@@ -421,6 +407,141 @@ function pileSize(pile) {
   };
 }
 
+// --- the pencil: an agent is at work --------------------------------------
+
+/* While an agent is at work on a sheet a pencil writes on its paper margin,
+   and the user is not asked for an opinion: what is on it is about to change.
+   The desk says how long it has been and how much longer it will be believed,
+   and not when, since its clock may not be this one's. */
+
+/** Turn how long into when, by this page's clock. */
+function clockWork(sheet) {
+  const work = sheet.working;
+  if (!work || 'until' in work) return;
+  work.since = Date.now() - work.for * 1000;
+  work.until = Date.now() + work.left * 1000;
+}
+
+const atWork = (sheet) => !!sheet && !!sheet.working && Date.now() < sheet.working.until;
+
+function workWords(sheet) {
+  const { why, count, since } = sheet.working;
+  if (why === 'feedback') return 'agent has your ' + (count === 1 ? 'comment' : count + ' comments');
+  const minutes = Math.floor((Date.now() - since) / 60000);
+  return 'agent at work · saved ' + (minutes ? minutes + ' min ago' : 'just now');
+}
+
+/* The writing is a line of loops that comes out of the pencil and runs off to
+   the left, so the pencil can stay where it is. It is worked out once, as the
+   line and the point at every step of three loops, after which it is back
+   where it began. It is animated as an attribute, which is painted, and not
+   with CSS, which would make a layer of it: see `.slide`. */
+const WRITING = (() => {
+  const STEPS = 16; // to a loop
+  const LOOPS = 3;
+  const TAIL = 8; // loops still to be seen
+  const at = (step, back) => {
+    const turn = ((step - back) / STEPS) * 2 * Math.PI;
+    const tall = 4.6 + 2 * Math.sin(turn / LOOPS + 0.6);
+    return [40 + 1.9 * Math.sin(turn) - (back / STEPS) * 4.7, 17.5 - (tall * (1 - Math.cos(turn))) / 2];
+  };
+  const say = (point) => point.map((v) => v.toFixed(2)).join(' ');
+  const lines = [];
+  const points = [];
+  for (let step = 0; step <= STEPS * LOOPS; step++) {
+    points.push(say(at(step, 0)));
+    lines.push('M' + Array.from({ length: STEPS * TAIL }, (_, back) => say(at(step, back))).join('L'));
+  }
+  return { lines, points };
+})();
+let pencils = 0;
+
+function pencil() {
+  const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const timing = 'dur="3s" repeatCount="indefinite"';
+  const ink = 'pencil-ink-' + ++pencils;
+  const el = document.createElement('span');
+  el.className = 'pencil';
+  el.innerHTML =
+    '<svg viewBox="0 0 68 22" preserveAspectRatio="xMaxYMid slice" aria-hidden="true">' +
+    '<linearGradient id="' + ink + '" gradientUnits="userSpaceOnUse" x1="2" x2="26"><stop class="faded"/><stop offset="1" class="ink"/></linearGradient>' +
+    '<path class="writing" stroke="url(#' + ink + ')" d="' + WRITING.lines[0] + '">' +
+    (still ? '' : '<animate attributeName="d" ' + timing + ' values="' + WRITING.lines.join(';') + '"/>') + '</path>' +
+    '<g transform="translate(' + WRITING.points[0] + ')">' +
+    (still ? '' : '<animateTransform attributeName="transform" type="translate" ' + timing + ' values="' + WRITING.points.join(';') + '"/>') +
+    '<g transform="rotate(-24)"><path class="wood" d="M0 0L6 -2.6V2.6Z"/><path class="lead" d="M0 0L2.2 -.95V.95Z"/>' +
+    '<path class="body" d="M6 -2.6H20V2.6H6Z"/><path class="shade" d="M6 .5H20V2.6H6Z"/>' +
+    '<path class="band" d="M20 -2.6H22V2.6H20Z"/><path class="rubber" d="M22 -2.6H23.6Q25 -2.6 25 -1.2V1.2Q25 2.6 23.6 2.6H22Z"/></g></g></svg>';
+  return el;
+}
+
+/** Lay a pencil in `host`, ahead of `before`, or lift the one that is there. */
+function setPencil(host, words, before) {
+  let el = host.querySelector('.pencil');
+  if (!words) return el && el.remove();
+  if (!el) host.insertBefore((el = pencil()), before);
+  el.title = words;
+}
+
+/** The pencil on a sheet, or on a closed pile with such a sheet in it. */
+function setWork(el) {
+  const pile = el.classList.contains('pile') && state.layout.piles[el.dataset.pileId];
+  const at = (pile ? pile.members : [el.dataset.sheetId]).map((id) => sheetsById.get(id)).filter(atWork);
+  const words = at.length && (pile ? at.map((s) => s.name + ': ' + workWords(s)).join('\n') : workWords(at[0]));
+  setPencil(el.querySelector('.sheet-chrome'), words, el.querySelector('.sheet-version'));
+}
+
+function setInboxWork(item) {
+  const sheet = sheetsById.get(item.dataset.inboxId);
+  setPencil(item, atWork(sheet) && workWords(sheet), null);
+}
+
+const workBtn = $('fullscreen-work');
+
+function showBarWork() {
+  const sheet = sheetsById.get(fullscreenId);
+  const on = atWork(sheet);
+  workBtn.hidden = !on;
+  setPencil(workBtn, on && workBtn.title, $('fullscreen-work-words'));
+  if (on) $('fullscreen-work-words').textContent = workWords(sheet);
+  // One already being written is let finish.
+  commentBtn.disabled = on && !commentInProgress();
+  commentBtn.title = on ? 'An agent is working on this. You can comment when it is done.' : 'Comment (c)';
+  placePicked();
+}
+
+function showWork(sheet) {
+  for (const el of nodes.values()) if (el.dataset.sheetId === sheet.id || pileOf(sheet.id) === el.dataset.pileId) {
+    if (el.querySelector('.sheet-chrome')) setWork(el);
+  }
+  const waiting = inboxItems.querySelector('[data-inbox-id="' + sheet.id + '"]');
+  if (waiting) setInboxWork(waiting);
+  if (fullscreenId === sheet.id) showBarWork();
+}
+
+/** The user knows better: nobody is working on this. */
+workBtn.addEventListener('click', async () => {
+  try {
+    const { sheets } = await apiPost('/api/done', { sheet_id: fullscreenId });
+    changeInPlace(sheets[0]);
+  } catch (err) {
+    showFeedbackNote(String(err.message || err));
+  }
+});
+
+// The desk says when an agent is done. When one has only gone quiet it says
+// nothing, having said already how long that would be believed.
+setInterval(() => {
+  for (const sheet of state.sheets) {
+    if (!sheet.working) continue;
+    if (!atWork(sheet)) {
+      sheet.working = null;
+      ringSheet(sheet);
+    }
+    showWork(sheet);
+  }
+}, 1000);
+
 // --- rendering ------------------------------------------------------------
 
 function contentNode(sheet) {
@@ -463,7 +584,7 @@ function fillBody(body, sheet) {
     // It takes over from its picture between one frame and the next.
     if (!wantsFrame) {
       node.decoding = 'sync';
-      // It may be of another shape than the version it was laid out for.
+      // It may be of another shape than the one it was laid out for.
       node.addEventListener('load', () => deskZoom.release(node));
     }
     body.classList.toggle('pictured', !wantsFrame);
@@ -558,6 +679,7 @@ function updateSheetEl(el, sheet, placement, { z, x, y }) {
   origin.textContent = sheet.origin ? 'from ' + sheet.origin : '';
   origin.hidden = !sheet.origin;
   setVersion(el, sheet);
+  setWork(el);
   setCommentBadge(el, sheet);
   fillBody(el.querySelector('.sheet-body'), sheet);
   el.style.zIndex = z;
@@ -712,6 +834,7 @@ function renderInbox() {
     // on the desk.
     if (sheet.kind !== 'html') fillBody(preview, sheet);
     else Object.assign(preview, { className: 'preview preview-generic', textContent: '.html' });
+    setInboxWork(item);
   }
   for (const item of here.values()) item.remove();
 }
@@ -757,39 +880,45 @@ function renderTrash() {
 
 // --- updates in place -----------------------------------------------------
 
-/** A sheet gained a version. Swap its pixels and paint a ring. Nothing else. */
+/** A sheet was saved. Swap its pixels, and unless there is more to come paint
+ *  a ring: it is ready to look at. Nothing else. */
 function swapInPlace(sheet) {
   const previous = sheetsById.get(sheet.id);
-  if (fullscreenId === sheet.id && fullscreenVersion === null && commentInProgress() && previous) {
-    fullscreenVersion = previous.version;
+  clockWork(sheet);
+  disarm(sheet);
+  const newer = previous && previous.save !== sheet.save; // it may only have been handed over
+  if (newer && fullscreenId === sheet.id && fullscreenSave === null && commentInProgress()) {
+    fullscreenSave = previous.save;
     heldBack = true;
+    editorHint.textContent = 'Saved again since · you are still on the one you began with · Enter saves';
   }
-  if (previous) Object.assign(previous, sheet);
-  else {
-    state.sheets.push(sheet);
-    indexSheets();
-  }
+  adopt(sheet);
   const bodies = surface.querySelectorAll('[data-sheet-content="' + sheet.id + '"]');
   for (const body of bodies) {
     fillBody(body, sheet);
     const el = body.closest('.sheet, .pile');
-    ring(el);
+    if (!el) continue; // in the inbox
     setVersion(el, sheet);
     setCommentBadge(el, sheet);
   }
-  const waiting = inboxItems.querySelector('[data-inbox-id="' + sheet.id + '"]');
-  if (waiting) {
-    renderInbox();
-    ring(waiting);
-  }
-  // A collapsed pile shows only its top sheet, so a member updating underneath
-  // would otherwise be silent. The ring is what says something in there changed.
-  const pileId = pileOf(sheet.id);
-  if (pileId) ring(nodes.get('pile:' + pileId));
+  if (inboxItems.querySelector('[data-inbox-id="' + sheet.id + '"]')) renderInbox();
+  showWork(sheet);
+  if (!atWork(sheet)) ringSheet(sheet);
   if (fullscreenId === sheet.id) {
     fillFullscreen(fullscreenSheet(), { keepView: true });
     renderPins(sheet);
   }
+}
+
+/** Say that a sheet is ready, wherever it is to be seen. */
+function ringSheet(sheet) {
+  ring(nodes.get('sheet:' + sheet.id));
+  ring(inboxItems.querySelector('[data-inbox-id="' + sheet.id + '"]'));
+  // A collapsed pile shows only its top sheet, so a member updating underneath
+  // would otherwise be silent. The ring is what says something in there changed.
+  const pileId = pileOf(sheet.id);
+  if (pileId) ring(nodes.get('pile:' + pileId));
+  if (fullscreenId === sheet.id && fullscreenSave === null) ring(fullscreenHolder);
 }
 
 const ringTimers = new WeakMap();
@@ -1226,11 +1355,10 @@ const fullscreenHolder = $('fullscreen-holder');
 const wordsLayer = $('fullscreen-words');
 const pinsLayer = $('fullscreen-pins');
 let fullscreenId = null;
-// null follows the latest revision; a number holds a historical revision.
-let fullscreenVersion = null;
+// null follows the latest save; a number holds an earlier one.
+let fullscreenSave = null;
 /** Whether it does so only until the comment being written is done with. */
 let heldBack = false;
-let startingVersion = false;
 let fullscreenView = { x: 0, y: 0, scale: 1 };
 let naturalSize = { w: 1200, h: 900 };
 
@@ -1260,7 +1388,7 @@ function openFullscreen(id) {
   cancelComment();
   closePopover();
   fullscreenId = id;
-  fullscreenVersion = null;
+  fullscreenSave = null;
   $('fullscreen-name').textContent = whereFrom(sheet);
   fullscreenEl.hidden = false;
   fullscreenView = { x: 0, y: READING_TOP, scale: 1 };
@@ -1278,7 +1406,7 @@ function focusSheet() {
 
 // Whether the next load of the fullscreen content should fit the view. Set
 // per fill, not captured by the load handler: the handler fires again on
-// every version that arrives, and a version must never move the view.
+// every save that arrives, and one must never move the view.
 let fitOnLoad = false;
 
 function fillFullscreen(sheet, { keepView }) {
@@ -1295,7 +1423,7 @@ function fillFullscreen(sheet, { keepView }) {
   fullscreenHolder.dataset.kind = sheet.kind;
   fitOnLoad = !keepView;
   if (sheet.pages) naturalSize = sheet.natural_size;
-  // A version that could not be rendered left a note; the next one starts clean.
+  // One that could not be rendered left a note; the next one starts clean.
   const broken = fullscreenHolder.querySelector('.sheet-broken');
   if (broken) broken.remove();
 
@@ -1326,7 +1454,6 @@ function fillFullscreen(sheet, { keepView }) {
     if (node.getAttribute('src') === src) return;
     node.src = src;
     delete node.dataset.ready;
-    if (old[i]) ring(fullscreenHolder);
   });
   for (const node of old.slice(pages.length)) {
     deskZoom.release(node);
@@ -1356,7 +1483,7 @@ const fullscreenLayer = deskZoom.layer($('fullscreen-slide'), fullscreenHolder, 
 });
 
 /** The holder is the figure's natural box; the pins are fractions of it. A
- *  new version with a different natural size resizes the box in place and
+ *  new save with a different natural size resizes the box in place and
  *  leaves the view — scale, position, and an open popover — exactly as the
  *  user had it. */
 function sizeHolder() {
@@ -1526,7 +1653,7 @@ async function layWords(sheet) {
   } catch (err) {
     return console.error('words', err);
   }
-  if (wordsLayer.dataset.url !== url) return; // another version has come up
+  if (wordsLayer.dataset.url !== url) return; // another save has come up
   const ruler = document.createElement('canvas').getContext('2d');
   ruler.font = '100px sans-serif';
   found.forEach((page, i) => {
@@ -1599,7 +1726,7 @@ wordsLayer.addEventListener('mousedown', (e) => {
 });
 
 /** Where a passage is on a PDF, a rectangle for each line of it, in fractions
- *  of the holder. None when the words are not in this version. */
+ *  of the holder. None when the words are not in this one. */
 function linesOf(passage) {
   const range = words && deskPassage.find(words, passage);
   if (!range) return [];
@@ -1670,42 +1797,67 @@ function commentInProgress() {
 function fullscreenSheet() {
   const sheet = fullscreenId === null ? null : sheetsById.get(fullscreenId);
   if (!sheet) return null;
-  if (fullscreenVersion === null) return sheet;
-  const record = (sheet.history || []).find((v) => v.n === fullscreenVersion);
-  if (!record) { fullscreenVersion = null; return sheet; }
-  return { ...sheet, version: record.n, kind: record.kind, natural_size: record.natural_size, pages: record.pages,
+  if (fullscreenSave === null) return sheet;
+  const record = (sheet.history || []).find((v) => v.n === fullscreenSave);
+  if (!record) { fullscreenSave = null; return sheet; }
+  return { ...sheet, save: record.n, version: record.version, kind: record.kind, natural_size: record.natural_size, pages: record.pages,
     content_url: record.content_url, download_url: record.download_url,
     open_comments: sheet.comments.filter((c) => c.open_on.includes(record.n)).length };
 }
 
 const versionSelect = $('fullscreen-version');
-const newVersionBtn = $('fullscreen-new-version');
+const keepBtn = $('fullscreen-keep');
 versionSelect.addEventListener('change', () => {
   const wanted = Number(versionSelect.value);
   cancelComment();
   closePopover();
   const latest = sheetsById.get(fullscreenId);
-  fullscreenVersion = wanted === latest.version ? null : wanted;
+  fullscreenSave = wanted === latest.save ? null : wanted;
   const sheet = fullscreenSheet();
   fillFullscreen(sheet, { keepView: false });
   renderPins(sheet);
 });
-newVersionBtn.addEventListener('click', async () => {
+/** What is on screen is worth going back to, whatever the agent does next. */
+keepBtn.addEventListener('click', async () => {
   const sheet = fullscreenSheet();
-  if (!sheet || fullscreenVersion !== null || startingVersion || commentInProgress()) return;
-  startingVersion = true;
-  newVersionBtn.disabled = true;
+  if (!sheet) return;
+  keepBtn.disabled = true;
   try {
-    const result = await apiPost('/api/version', { sheet_id: sheet.id, version: sheet.version });
-    swapInPlace(result.sheet);
+    changeInPlace((await apiPost('/api/keep', { sheet_id: sheet.id, save: sheet.save })).sheet);
   } catch (err) {
     showFeedbackNote(String(err.message || err));
     await refresh();
-  } finally {
-    startingVersion = false;
-    if (fullscreenSheet()) renderPins(fullscreenSheet());
   }
 });
+
+/** The versions, newest first, and under them what an agent saved on the way
+ *  from one to the next, which has no number and goes by the time. */
+function listVersions(sheet) {
+  versionSelect.textContent = '';
+  const saves = document.createElement('optgroup');
+  saves.label = 'agent’s saves';
+  const today = new Date().toDateString();
+  for (const record of [...sheet.history].reverse()) {
+    const latest = record === sheet.history.at(-1);
+    const option = document.createElement('option');
+    option.value = record.n;
+    option.selected = record.n === sheet.save;
+    if (record.marked || latest) {
+      option.textContent = 'v' + record.version;
+      versionSelect.appendChild(option);
+    } else {
+      const at = new Date(record.created_at * 1000);
+      const day = at.toDateString() === today ? '' : at.toLocaleDateString([], { day: 'numeric', month: 'short' }) + ' ';
+      option.textContent = day + at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      saves.appendChild(option);
+    }
+  }
+  if (saves.firstChild) versionSelect.appendChild(saves);
+  const { kept } = sheet.history.find((v) => v.n === sheet.save);
+  keepBtn.disabled = kept;
+  keepBtn.textContent = kept ? 'kept' : 'keep';
+  keepBtn.title = kept ? 'This one stays' : 'Keep this one as a version, whatever is saved after it';
+}
 
 function setCommentBadge(el, sheet) {
   const badge = el.querySelector('.sheet-comments');
@@ -1717,12 +1869,23 @@ function setCommentBadge(el, sheet) {
 }
 
 /** A sheet's record changed — a comment came or went. Update what shows it
- *  and nothing else: no ring, no re-render, no layout. */
+ *  and nothing else: no re-render, no layout. */
 function changeInPlace(sheet) {
-  if (!sheetsById.has(sheet.id)) return;
-  Object.assign(sheetsById.get(sheet.id), sheet);
+  const previous = sheetsById.get(sheet.id);
+  if (!previous) return;
+  // Told of a save ahead of the save itself: take it as one, or the picture
+  // would be the old one under the new one's number.
+  if (sheet.save > previous.save) return swapInPlace(sheet);
+  const was = atWork(previous);
+  clockWork(sheet);
+  disarm(sheet);
+  adopt(sheet);
+  showWork(sheet);
+  if (was && !atWork(sheet)) ringSheet(sheet); // it has been handed over
   for (const el of nodes.values()) {
-    if (el.dataset.sheetId === sheet.id) setCommentBadge(el, sheet);
+    if (el.dataset.sheetId !== sheet.id) continue;
+    setVersion(el, sheet); // marking an earlier save moves the latest one's number
+    setCommentBadge(el, sheet);
   }
   if (fullscreenId === sheet.id) renderPins(sheet);
 }
@@ -1740,7 +1903,7 @@ let feedbackNoteTimer = null;
 /** Only a local sheet with open comments can be asked about: a sent sheet's
  *  script is on another machine, and no comments is nothing to read. */
 function setFeedbackButton(sheet) {
-  feedbackBtn.hidden = !!sheet.origin || fullscreenVersion !== null;
+  feedbackBtn.hidden = !!sheet.origin || fullscreenSave !== null;
   feedbackBtn.disabled = !(sheet.open_comments > 0);
 }
 
@@ -1772,7 +1935,7 @@ function showFeedbackNote(text) {
 
 async function requestFeedback() {
   const sheet = fullscreenSheet();
-  if (!sheet || sheet.origin || fullscreenVersion !== null || !(sheet.open_comments > 0)) return;
+  if (!sheet || sheet.origin || fullscreenSave !== null || !(sheet.open_comments > 0)) return;
   const command = 'desk feedback ' + sheet.source_path;
   const copied = await copyText(command);
   try {
@@ -1790,7 +1953,7 @@ feedbackBtn.addEventListener('click', requestFeedback);
 
 /* The download button hands the user the store's copy of the sheet under the
    lamp: the bytes exactly as they were published, under the file's own name.
-   The URL is read at click time, so a version arriving while the view is
+   The URL is read at click time, so a save arriving while the view is
    open downloads what is on screen. It shows for every sheet, sent ones
    included — a copy is precisely what the user wants to take away. */
 $('fullscreen-download').addEventListener('click', () => {
@@ -1809,21 +1972,13 @@ $('fullscreen-download').addEventListener('click', () => {
  *  at once, where it is also the way to them. */
 function renderPins(sheet) {
   sheet = fullscreenSheet() || sheet;
-  versionSelect.textContent = '';
-  for (const record of sheet.history || []) {
-    const option = document.createElement('option');
-    option.value = record.n;
-    option.textContent = 'v' + record.n;
-    option.selected = record.n === sheet.version;
-    versionSelect.appendChild(option);
-  }
-  newVersionBtn.hidden = viewing === 'frame'; // its comments would only follow
-  newVersionBtn.disabled = startingVersion || fullscreenVersion !== null || commentInProgress();
+  listVersions(sheet);
+  showBarWork();
   setFeedbackButton(sheet);
   pinsLayer.textContent = '';
   pinsInBar.textContent = '';
   if (pendingPin) pinsLayer.appendChild(pendingPin);
-  const open = sheet.comments.filter((c) => c.open_on.includes(sheet.version));
+  const open = sheet.comments.filter((c) => c.open_on.includes(sheet.save));
   for (const comment of open) {
     const anchor = spotOn(sheet, comment);
     const pin = anchor && viewing !== 'frame' ? pinOn(anchor) : null;
@@ -1845,12 +2000,12 @@ function renderPins(sheet) {
   }
 }
 
-/** What of its anchor a comment has on this version. A box on a PDF moves with
+/** What of its anchor a comment has on this save. A box on a PDF moves with
  *  its page, or has gone with it; and words that are gone are gone, though the
  *  same ones be somewhere else. */
 function spotOn(sheet, comment) {
-  if (sheet.version in comment.moved) return comment.moved[sheet.version];
-  const gone = fullscreenVersion === null && comment.in_file && !comment.in_file_now;
+  if (sheet.save in comment.moved) return comment.moved[sheet.save];
+  const gone = fullscreenSave === null && comment.in_file && !comment.in_file_now;
   return gone && 'quote' in comment.anchor ? null : comment.anchor;
 }
 
@@ -1861,7 +2016,7 @@ function makeLabel(comment, sheet) {
   label.className = 'pin-label' + (comment.kind === 'question' ? ' question' : '');
   label.dataset.commentId = comment.id;
   label.textContent = labelOf(comment);
-  const earlier = comment.version !== sheet.version ? ' made on v' + comment.version : '';
+  const earlier = comment.save !== sheet.save ? ' made on v' + comment.version : '';
   label.title = (comment.kind === 'question' ? 'question' + earlier + ': ' : earlier && earlier.slice(1) + ': ') + comment.text;
   label.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -1892,7 +2047,7 @@ function pinLabel(commentId) {
   return labels.find((label) => label.dataset.commentId === commentId);
 }
 
-/** A mark for an anchor, or null for words that are not on this version. */
+/** A mark for an anchor, or null for words that are not on this one. */
 function pinOn(anchor) {
   const pin = document.createElement('div');
   if (!('quote' in anchor)) {
@@ -1918,12 +2073,23 @@ const HINTS = {
   frame: 'select words, or click what it is about',
 };
 
+const NOT_YET = 'an agent is working on this — you can comment when it is done';
+
+/** An agent has started on a sheet the user was about to comment on. One being
+ *  written is let finish, and is kept on what it was begun on. */
+function disarm(sheet) {
+  if (sheet.id !== fullscreenId || !commentMode || !atWork(sheet)) return;
+  cancelComment();
+  showFeedbackNote(NOT_YET);
+}
+
 /** Comment on the words that are selected, or on what the user does next. */
 function armComment() {
   if (!fullscreenSheet()) return;
   closePopover();
   if (!editorEl.hidden) return editorText.focus();
   if (commentMode) return cancelComment();
+  if (atWork(sheetsById.get(fullscreenId))) return showFeedbackNote(NOT_YET);
   if (picked) return openEditor(picked.anchor, picked.spot);
   setArmed(true);
 }
@@ -1934,8 +2100,7 @@ function setArmed(on) {
   commentBtn.classList.toggle('armed', on);
   commentHint.textContent = HINTS[viewing] + ' — Enter for the whole sheet, Esc to cancel';
   commentHint.hidden = !on;
-  newVersionBtn.disabled = startingVersion || fullscreenVersion !== null || on;
-  placePicked();
+  showBarWork();
   tellFrame('arm', { on });
 }
 
@@ -1947,7 +2112,7 @@ function pick(at) {
 }
 
 function placePicked() {
-  pickedBtn.hidden = !picked || commentInProgress();
+  pickedBtn.hidden = !picked || commentInProgress() || atWork(sheetsById.get(fullscreenId));
   if (pickedBtn.hidden) return;
   const r = picked.spot();
   putAt(pickedBtn, r.right - pickedBtn.offsetWidth, r.bottom + 8);
@@ -1996,10 +2161,12 @@ function beginCommentDrag(e) {
   pinsLayer.appendChild(pendingPin);
   captureDrag(e, {
     move(ev) {
+      if (!commentMode) return; // called off: an agent began work meanwhile
       if (Math.abs(ev.clientX - e.clientX) > CLICK_SLOP || Math.abs(ev.clientY - e.clientY) > CLICK_SLOP) moved = true;
       if (moved) placePin(pendingPin, anchorAt(ev));
     },
     up(ev) {
+      if (!commentMode) return;
       // A click is a point: a rectangle of zero size.
       openEditor(moved ? anchorAt(ev) : { x: from.x, y: from.y, w: 0, h: 0 });
     },
@@ -2027,7 +2194,6 @@ function openEditor(anchor, spot = anchor && (() => boxOnScreen(anchor))) {
   tellPins();
   editorHint.textContent = anchor ? EDITOR_HINT : 'On the whole sheet · ' + EDITOR_HINT;
   editorEl.hidden = false;
-  newVersionBtn.disabled = true;
   pick(null);
   positionEditor();
   editorText.focus();
@@ -2056,12 +2222,12 @@ function cancelComment(saved) {
   tellPins();
   focusSheet();
   if (reloadPending) location.reload();
-  // On to the version that came meanwhile, unless what was just written is
-  // only on this one, as a box on a figure is.
+  // On to what was saved meanwhile. What was just written goes with it, since
+  // no agent has read it.
   const sheet = heldBack && sheetsById.get(fullscreenId);
   heldBack = false;
-  if (!sheet || (saved && !saved.open_on.includes(sheet.version))) return;
-  fullscreenVersion = null;
+  if (!sheet || (saved && !saved.open_on.includes(sheet.save))) return;
+  fullscreenSave = null;
   fillFullscreen(sheet, { keepView: true });
   renderPins(sheet);
 }
@@ -2077,7 +2243,7 @@ async function saveComment() {
     const { sheet } = await apiPost('/api/comments', {
       op: 'add',
       sheet_id: fullscreenId,
-      version: fullscreenSheet().version,
+      save: fullscreenSheet().save,
       anchor: pendingAnchor,
       text,
     });
@@ -2111,7 +2277,7 @@ function showPopover(commentId, at) {
   openCommentId = commentId;
   popoverAt = at;
   const question = comment.kind === 'question';
-  const earlier = comment.version !== sheet.version;
+  const earlier = comment.save !== sheet.save;
   // Only a comment with nowhere on the sheet to be is opened from the bar.
   const lost = comment.anchor && at.parentNode === pinsInBar;
   const words = lost && (comment.anchor.quote || comment.anchor.text);
@@ -2119,7 +2285,8 @@ function showPopover(commentId, at) {
   $('comment-popover-head').textContent =
     '#' + comment.number + (question ? ' · question' : '') + ' · ' +
     (earlier ? (question ? 'asked' : 'made') + ' on v' + comment.version + ', now v' + sheet.version : 'v' + comment.version) +
-    (lost ? ' · no longer here' + (words ? ': “' + words + '”' : '') : comment.anchor ? '' : ' · whole sheet');
+    (lost ? ' · no longer here' + (words ? ': “' + words + '”' : '') : comment.anchor ? '' : ' · whole sheet') +
+    (comment.given_version ? ' · an agent has read it' : '');
   $('comment-popover-text').textContent = comment.text;
   renderThread(comment);
   popoverEl.hidden = false;
@@ -2176,7 +2343,7 @@ async function saveReply() {
       comment_id: openCommentId,
       author: 'user',
       text,
-      version: fullscreenSheet().version,
+      save: fullscreenSheet().save,
     });
     replyText.value = '';
     changeInPlace(sheet);
@@ -2206,7 +2373,7 @@ function closePopover() {
 
 async function commentOp(op) {
   if (openCommentId === null || fullscreenId === null) return;
-  const params = { op, sheet_id: fullscreenId, comment_id: openCommentId, version: fullscreenSheet().version };
+  const params = { op, sheet_id: fullscreenId, comment_id: openCommentId, save: fullscreenSheet().save };
   closePopover();
   try {
     const { sheet } = await apiPost('/api/comments', params);
@@ -2425,7 +2592,7 @@ function listen() {
 
   source.addEventListener('sheet.created', (e) => {
     const data = JSON.parse(e.data);
-    swapOrAdd(data.sheet);
+    adopt(data.sheet);
     state.layout = data.layout;
     adoptGeometry(data.geometry);
     render();
@@ -2433,10 +2600,10 @@ function listen() {
   });
 
   // The whole point of the desk: no move, no scroll, no reflow, no refetch.
-  source.addEventListener('sheet.version', (e) => swapInPlace(JSON.parse(e.data).sheet));
+  source.addEventListener('sheet.saved', (e) => swapInPlace(JSON.parse(e.data).sheet));
 
   // A comment was added, resolved, or removed — on this page or another. The
-  // sheet's record changed and nothing else did: no ring, nothing moves.
+  // sheet's record changed, or an agent started or finished: nothing moves.
   source.addEventListener('sheet.changed', (e) => changeInPlace(JSON.parse(e.data).sheet));
 
   source.addEventListener('sheet.trashed', (e) => {
@@ -2462,7 +2629,7 @@ function listen() {
 
   source.addEventListener('sheet.restored', (e) => {
     const data = JSON.parse(e.data);
-    swapOrAdd(data.sheet);
+    adopt(data.sheet);
     state.layout = data.layout;
     adoptGeometry(data.geometry);
     refresh();
@@ -2546,14 +2713,6 @@ document.addEventListener('visibilitychange', () => {
     listen();
   }
 });
-
-function swapOrAdd(sheet) {
-  if (sheetsById.has(sheet.id)) Object.assign(sheetsById.get(sheet.id), sheet);
-  else {
-    state.sheets.push(sheet);
-    indexSheets();
-  }
-}
 
 // --- start ----------------------------------------------------------------
 

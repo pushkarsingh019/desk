@@ -194,7 +194,7 @@ def add_sheet(state: dict, sheet_id: str, w: int = DEFAULT_WIDTH, h: int = DEFAU
     """Give the desk a sheet it does not have yet. It lands in the inbox.
 
     A sheet the desk already knows is left exactly where the user put it — this
-    is what makes a new version update in place instead of jumping home.
+    is what makes a new save update in place instead of jumping home.
     """
     if sheet_id in state["sheets"]:
         return _copy(state)

@@ -14,36 +14,31 @@
 /* === DAY — a table in a good coffee shop ================================= */
 
 html[data-skin="day"] {
-  /* Past the desk is a café floor: warm terrazzo, softly lit from a window
-     up and to the left. Speckle is three offset dot layers on prime-ish
-     spacings, so no repeat is visible at any pan position. */
+  /* Past the desk is a café floor, well below it and so out of focus: pale
+     stone, softly lit from a window up and to the left. */
   --floor-bg:
-    radial-gradient(circle at 20% 14%, rgba(255, 250, 238, .55), transparent 46%),
-    radial-gradient(circle 2.5px at 12px 22px, rgba(122, 108, 92, .32), transparent 100%),
-    radial-gradient(circle 3.5px at 58px 74px, rgba(158, 142, 120, .30), transparent 100%),
-    radial-gradient(circle 2px at 96px 38px, rgba(96, 84, 70, .26), transparent 100%),
-    linear-gradient(168deg, #ded5c6, #cec4b3 52%, #bdb3a2);
+    radial-gradient(120% 110% at 16% 8%, rgba(255, 250, 238, .50), transparent 58%),
+    url("/floor-day.webp") 0 0 / 1024px 1024px,
+    #cec4b3;
   --floor-deep: #cec4b3;
 
   /* A warm mid oak: light enough to read as a café table, dark enough that a
      white figure still separates from it without help. */
-  --slab-bg:
-    radial-gradient(ellipse 78% 62% at 34% 18%, rgba(255, 248, 228, .30), transparent 72%),
-    linear-gradient(102deg, rgba(255, 252, 242, .14) 0 22%, transparent 52%),
-    radial-gradient(ellipse 46% 10% at 26% 30%, rgba(150, 104, 58, .34), transparent 72%),
-    radial-gradient(ellipse 38% 8% at 72% 68%, rgba(146, 100, 54, .30), transparent 72%),
-    linear-gradient(#c39a68, #b78d5c 54%, #a87f50);
+  --slab-tone: #ba9164;
+  --wood: url("/oak.webp");
+  --wood-fine: url("/oak-fine.webp");
+  --wood-fine-strength: .65;
+  /* One big window, up and to the left. Everything else on this desk that is
+     lit or throws a shadow agrees with it. */
+  --slab-light:
+    radial-gradient(ellipse 80% 90% at 14% 6%, rgba(255, 249, 232, .26), transparent 70%),
+    linear-gradient(128deg, transparent 46%, rgba(72, 42, 14, .16));
   --slab-shadow:
-    inset 0 2px 0 rgba(255, 250, 232, .55),
-    inset 0 -20px 24px -20px rgba(84, 52, 22, .40),
-    0 8px 14px rgba(74, 56, 34, .26),
-    0 34px 60px rgba(74, 56, 34, .30);
-
-  /* Oak grain is coarser and straighter than walnut, and paler against its
-     own ground. */
-  --grain-ink: #7c5330;
-  --grain-size: 660px;
-  --grain-opacity: .55;
+    inset 2px 2px 1px rgba(255, 246, 222, .55),
+    inset -2px -2px 1px rgba(74, 44, 16, .40),
+    inset -10px -12px 18px -10px rgba(74, 44, 16, .28),
+    5px 7px 12px rgba(62, 46, 26, .30),
+    26px 38px 70px rgba(62, 46, 26, .34);
 
   /* Chrome goes light: pale canvas and warm bronze instead of leather and
      brass, so the room stays airy. */
@@ -71,33 +66,21 @@ html[data-skin="day"] {
   --comment-badge: #c2255c;
   --comment-badge-ink: #ffffff;
 
-  /* Daylight is flat and from everywhere, so paper needs a crisper contact
+  /* Daylight is soft and the wood is pale, so paper needs a crisper contact
      line here than it does under a lamp — a light desk is where a white sheet
      most easily stops reading as an object. */
   --paper-edge: rgba(0, 0, 0, .16);
   --paper-shadow:
-    0 1px 1px rgba(72, 46, 18, .40),
-    0 3px 6px rgba(72, 46, 18, .22),
-    0 12px 20px -8px rgba(60, 38, 14, .30);
+    0 0 1px rgba(72, 46, 18, .34),
+    1px 1px 2px rgba(72, 46, 18, .34),
+    2px 4px 8px rgba(72, 46, 18, .20),
+    8px 14px 24px -8px rgba(60, 38, 14, .32);
 
-  /* Daylight: the cup as shot, lifted a touch and cooled slightly to sit in
-     window light rather than the tungsten it was photographed under. */
-  --cup-filter: brightness(1.08) saturate(.94) hue-rotate(-4deg);
-  --ceramic: linear-gradient(148deg, #ffffff 0%, #f7f9f4 34%, #dfe4d9 70%, #b9c0b2 100%);
-  --ceramic-handle-lit: #ffffff;
-  --ceramic-handle: #e8ece2;
-  --ceramic-handle-lo: #bcc2b4;
-  --steam-ink: rgba(255, 255, 255, .34);
+  --cup: url("/mug-day.webp");
+  --steam-ink: rgba(255, 255, 255, .85);
 
-  --leaf-hi: #6fab54;
-  --leaf-mid: #55913f;
-  --leaf-lo: #3f6f36;
-  --pot: #cd7c4f;
-  --pot-lip: #ad5f38;
-  --soil: #4a352a;
-  --plant-shadow: rgba(96, 74, 44, .26);
-  --plant-a-opacity: 1;
-  --plant-b-opacity: 1;
+  --plant-a: url("/plant-a-day.webp");
+  --plant-b: url("/plant-b-day.webp");
 }
 
 /* === NIGHT — one warm lamp, late ========================================= */
@@ -108,34 +91,22 @@ html[data-skin="night"] {
   --floor-bg: radial-gradient(120% 100% at 52% 62%, #241a13, #120c08 62%, #0b0705);
   --floor-deep: #0b0705;
 
-  /* Dark walnut, and mostly in shadow. Nearly all of the light on this desk
-     comes from #lamp, which is a separate object inside the slab. */
-  --slab-bg:
-    linear-gradient(101deg, rgba(255, 228, 178, .05) 0 16%, transparent 44%),
-    radial-gradient(ellipse 42% 9% at 30% 34%, rgba(72, 44, 24, .45), transparent 70%),
-    radial-gradient(ellipse 34% 7% at 68% 71%, rgba(68, 40, 22, .40), transparent 70%),
-    linear-gradient(#2f2018, #271a13 55%, #1e140e);
+  /* Dark walnut under one lamp. The lamp is a real object at a fixed spot on
+     the desk, near where it opens: pan, and the pool goes with the wood. It
+     lights the grain rather than washing over it, which is why most of this
+     is the dark that falls away from the lamp and little of it is glow. */
+  --slab-tone: #2b1d14;
+  --wood: url("/walnut.webp");
+  --wood-fine: url("/walnut-fine.webp");
+  --slab-light:
+    radial-gradient(circle 1500px at 760px 560px, rgba(255, 188, 108, .20), rgba(255, 170, 90, .08) 46%, transparent),
+    radial-gradient(circle 3400px at 760px 560px, rgba(14, 8, 4, .06), rgba(14, 8, 4, .34) 26%, rgba(13, 7, 4, .58) 52%, rgba(11, 6, 3, .68));
   --slab-shadow:
-    inset 0 2px 0 rgba(255, 214, 150, .16),
-    inset 0 -22px 26px -20px rgba(0, 0, 0, .65),
-    0 6px 10px rgba(0, 0, 0, .55),
-    0 34px 64px rgba(0, 0, 0, .70);
-
-  --grain-ink: #120b06;
-  --grain-size: 512px;
-  --grain-opacity: .8;
-
-  /* The lamp is a real object at a fixed spot on the desk: pan and the pool
-     goes with the wood, because the lamp is bolted to the table. It is a child
-     of #desktop, so it can never fall on a figure — only behind one. */
-  --lamp-size: 2600px;
-  --lamp-x: 760px;
-  --lamp-y: 560px;
-  --lamp-bg: radial-gradient(closest-side,
-    rgba(255, 206, 138, .30) 0%,
-    rgba(255, 186, 110, .17) 34%,
-    rgba(210, 140, 70, .07) 62%,
-    transparent 82%);
+    inset 2px 2px 1px rgba(255, 208, 146, .20),
+    inset -2px -2px 1px rgba(0, 0, 0, .55),
+    inset -10px -14px 22px -10px rgba(0, 0, 0, .50),
+    5px 7px 12px rgba(0, 0, 0, .55),
+    26px 38px 70px rgba(0, 0, 0, .70);
 
   --brass: #f0cf8c;
   --brass-lo: #b4894a;
@@ -159,36 +130,14 @@ html[data-skin="night"] {
   --comment-badge-ink: #fff6ec;
 
   --paper-shadow:
-    0 1px 2px rgba(0, 0, 0, .55),
-    0 4px 9px rgba(0, 0, 0, .34),
-    0 18px 30px -10px rgba(0, 0, 0, .52);
+    1px 1px 2px rgba(0, 0, 0, .55),
+    3px 5px 10px rgba(0, 0, 0, .36),
+    10px 18px 30px -10px rgba(0, 0, 0, .55);
 
-  /* Lamplight: the same cup, darker and pushed warm, as if lit by the one
-     lamp on the desk. The steam is visible because it catches that lamp. */
-  --cup-filter: brightness(.8) sepia(.22) saturate(1.15);
-  --ceramic: linear-gradient(148deg, #f0eadd 0%, #ded7c7 34%, #b8b0a0 70%, #8d8677 100%);
-  --ceramic-handle-lit: #ddd2c0;
-  --ceramic-handle: #bfb3a0;
-  --ceramic-handle-lo: #948877;
-  --steam-ink: rgba(255, 224, 176, .34);
+  --cup: url("/mug-night.webp");
+  --steam-ink: rgba(255, 232, 200, .42);
 
-  /* Foliage this far from the lamp is silhouette with a warm rim. */
-  --leaf-hi: #3a5c40;
-  --leaf-mid: #2b4630;
-  --leaf-lo: #1c3124;
-  --pot: #5a3a28;
-  --pot-lip: #43291c;
-  --soil: #1a120d;
-  --plant-shadow: rgba(0, 0, 0, .45);
-  --plant-a-opacity: 1;
-  --plant-b-opacity: 0;
-}
-
-/* The day skin's terrazzo is a tiled speckle, so its dot layers need a size;
-   the wash and the base do not. Kept out of the variable so `desk.css` never
-   has to know a floor can be tiled. */
-html[data-skin="day"] #viewport {
-  background-size: 100% 100%, 118px 118px, 137px 137px, 101px 101px, 100% 100%;
+  --plant-a: url("/plant-a-night.webp");
 }
 
 /* Under daylight the sheet header is on white paper on light wood, where a

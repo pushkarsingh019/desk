@@ -4,6 +4,7 @@ These tests drive the whole server through HTTP: store, versions, watcher,
 tombstones, debounce. Nothing below this seam is tested directly.
 """
 
+import re
 import struct
 import zlib
 
@@ -112,10 +113,10 @@ def test_publishing_an_unknown_source_path_creates_a_sheet_at_version_1(desk, fi
     sheet = desk.publish(fig).json()["sheet"]
 
     assert sheet["version"] == 1
-    assert sheet["versions"] == [1]
+    assert sheet["saves"] == [1]
 
 
-def test_publishing_a_known_source_path_appends_a_version_to_the_same_sheet(desk, figures):
+def test_publishing_a_known_source_path_adds_a_save_to_the_same_sheet(desk, figures):
     fig = figures / "fit.svg"
     fig.write_text(SVG.format(color="red"))
     first = desk.publish(fig).json()["sheet"]
@@ -124,11 +125,11 @@ def test_publishing_a_known_source_path_appends_a_version_to_the_same_sheet(desk
     second = desk.publish(fig).json()["sheet"]
 
     assert second["id"] == first["id"]
-    assert second["version"] == 2
+    assert second["save"] == 2
     assert len(desk.sheets()) == 1
 
 
-def test_a_new_version_serves_the_new_content_and_keeps_the_old_one(desk, figures):
+def test_a_save_serves_the_new_content_and_keeps_the_old_one(desk, figures):
     fig = figures / "fit.svg"
     fig.write_text(SVG.format(color="red"))
     first = desk.publish(fig).json()["sheet"]
@@ -139,7 +140,7 @@ def test_a_new_version_serves_the_new_content_and_keeps_the_old_one(desk, figure
     assert desk.get(f"/api/content/main/{first['id']}/1").text == SVG.format(color="red")
 
 
-def test_a_new_version_leaves_position_and_size_untouched(desk, figures):
+def test_a_save_leaves_position_and_size_untouched(desk, figures):
     fig = figures / "fit.svg"
     fig.write_text(SVG.format(color="red"))
     sheet = desk.publish(fig).json()["sheet"]
@@ -158,15 +159,15 @@ def test_a_new_version_leaves_position_and_size_untouched(desk, figures):
     assert after == before
 
 
-def test_version_history_caps_at_twenty_and_the_oldest_is_evicted(desk, figures):
+def test_saves_cap_at_twenty_and_the_oldest_is_evicted(desk, figures):
     fig = figures / "fit.svg"
     for i in range(21):
         fig.write_text(SVG.format(color=f"#{i:06x}"))
         sheet = desk.publish(fig).json()["sheet"]
 
-    assert sheet["version"] == 21
-    assert sheet["versions"] == list(range(2, 22))
-    assert len(sheet["versions"]) == 20
+    assert sheet["save"] == 21
+    assert sheet["saves"] == list(range(2, 22))
+    assert len(sheet["saves"]) == 20
     assert desk.get(f"/api/content/main/{sheet['id']}/1").status == 404
     assert desk.get(f"/api/content/main/{sheet['id']}/2").status == 200
 
@@ -280,7 +281,7 @@ def test_a_new_sheet_emits_a_created_event(desk, figures):
     assert event["sheet"]["version"] == 1
 
 
-def test_a_new_version_emits_a_version_event_carrying_the_new_content_url(desk, figures):
+def test_a_save_emits_an_event_carrying_the_new_content_url(desk, figures):
     fig = figures / "fit.svg"
     fig.write_text(SVG.format(color="red"))
     first = desk.publish(fig).json()["sheet"]
@@ -288,15 +289,15 @@ def test_a_new_version_emits_a_version_event_carrying_the_new_content_url(desk, 
     with desk.events() as stream:
         fig.write_text(SVG.format(color="blue"))
         desk.publish(fig)
-        event = stream.await_event("sheet.version")
+        event = stream.await_event("sheet.saved")
 
     assert event["sheet"]["id"] == first["id"]
-    assert event["sheet"]["version"] == 2
+    assert event["sheet"]["save"] == 2
     assert event["sheet"]["content_url"] != first["content_url"]
     assert desk.get(event["sheet"]["content_url"]).text == SVG.format(color="blue")
 
 
-def test_a_version_event_carries_no_layout_so_nothing_can_move(desk, figures):
+def test_a_save_event_carries_no_layout_so_nothing_can_move(desk, figures):
     fig = figures / "fit.svg"
     fig.write_text(SVG.format(color="red"))
     sheet = desk.publish(fig).json()["sheet"]
@@ -305,7 +306,7 @@ def test_a_version_event_carries_no_layout_so_nothing_can_move(desk, figures):
     with desk.events() as stream:
         fig.write_text(SVG.format(color="blue"))
         desk.publish(fig)
-        event = stream.await_event("sheet.version")
+        event = stream.await_event("sheet.saved")
 
     assert "layout" not in event
     after = desk.state()["layout"]["sheets"][sheet["id"]]
@@ -340,7 +341,7 @@ def test_two_open_pages_both_receive_the_event(desk, figures):
 # --- 04: implicit watching ------------------------------------------------
 
 
-def test_changing_a_published_file_creates_a_version_with_no_second_publish(desk, figures):
+def test_changing_a_published_file_makes_a_save_with_no_second_publish(desk, figures):
     fig = figures / "fit.svg"
     fig.write_text(SVG.format(color="red"))
     sheet = desk.publish(fig).json()["sheet"]
@@ -348,8 +349,8 @@ def test_changing_a_published_file_creates_a_version_with_no_second_publish(desk
     fig.write_text(SVG.format(color="blue"))
 
     desk.await_condition(
-        lambda s: any(x["id"] == sheet["id"] and x["version"] == 2 for x in s["sheets"]),
-        what="version 2 from the watcher",
+        lambda s: any(x["id"] == sheet["id"] and x["save"] == 2 for x in s["sheets"]),
+        what="a save from the watcher",
     )
     assert desk.get(f"/api/content/main/{sheet['id']}/2").text == SVG.format(color="blue")
 
@@ -361,9 +362,9 @@ def test_changing_a_watched_file_emits_an_sse_event(desk, figures):
 
     with desk.events() as stream:
         fig.write_text(SVG.format(color="blue"))
-        event = stream.await_event("sheet.version")
+        event = stream.await_event("sheet.saved")
 
-    assert event["sheet"]["version"] == 2
+    assert event["sheet"]["save"] == 2
 
 
 def test_a_change_leaves_position_and_size_untouched(desk, figures):
@@ -376,14 +377,14 @@ def test_a_change_leaves_position_and_size_untouched(desk, figures):
 
     fig.write_text(SVG.format(color="blue"))
     desk.await_condition(
-        lambda s: any(x["id"] == sid and x["version"] == 2 for x in s["sheets"]),
-        what="version 2",
+        lambda s: any(x["id"] == sid and x["save"] == 2 for x in s["sheets"]),
+        what="the save",
     )
 
     assert desk.state()["layout"]["sheets"][sid] == before
 
 
-def test_a_burst_of_writes_debounces_into_a_single_version(desk, figures):
+def test_a_burst_of_writes_debounces_into_a_single_save(desk, figures):
     import time
 
     fig = figures / "fit.svg"
@@ -398,12 +399,12 @@ def test_a_burst_of_writes_debounces_into_a_single_version(desk, figures):
         time.sleep(0.02)
 
     desk.await_condition(
-        lambda s: any(x["id"] == sid and x["version"] == 2 for x in s["sheets"]),
-        what="the debounced version",
+        lambda s: any(x["id"] == sid and x["save"] == 2 for x in s["sheets"]),
+        what="the debounced save",
     )
     time.sleep(0.6)
     sheet = [x for x in desk.sheets() if x["id"] == sid][0]
-    assert sheet["version"] == 2, f"burst of {i} writes produced {sheet['version']} versions"
+    assert sheet["save"] == 2, f"burst of {i} writes produced {sheet['save']} saves"
 
 
 def test_a_file_that_was_never_published_is_never_picked_up(desk, figures):
@@ -431,8 +432,8 @@ def test_watches_survive_a_server_restart(desk, figures):
 
     fig.write_text(SVG.format(color="blue"))
     desk.await_condition(
-        lambda s: any(x["id"] == sid and x["version"] == 2 for x in s["sheets"]),
-        what="a version created after restart",
+        lambda s: any(x["id"] == sid and x["save"] == 2 for x in s["sheets"]),
+        what="a save after a restart",
     )
 
 
@@ -450,7 +451,7 @@ def test_deleting_a_watched_source_file_does_not_damage_the_sheet(desk, figures)
     assert desk.get(sheet["content_url"]).text == SVG.format(color="red")
 
 
-def test_a_watched_file_rewritten_with_identical_bytes_makes_no_new_version(desk, figures):
+def test_a_watched_file_rewritten_with_identical_bytes_makes_no_save(desk, figures):
     import time
 
     fig = figures / "fit.svg"
@@ -461,10 +462,10 @@ def test_a_watched_file_rewritten_with_identical_bytes_makes_no_new_version(desk
     time.sleep(0.9)
 
     sheet = [x for x in desk.sheets() if x["id"] == sid][0]
-    assert sheet["version"] == 1
+    assert sheet["save"] == 1 and sheet["working"] is None
 
 
-def test_a_watched_file_left_empty_while_it_is_rewritten_makes_no_version(desk, figures):
+def test_a_watched_file_left_empty_while_it_is_rewritten_makes_no_save(desk, figures):
     """A PDF tool empties the file, then takes seconds to fill it: far longer
     than any debounce. The sheet keeps the picture it had until there is one."""
     import time
@@ -475,12 +476,12 @@ def test_a_watched_file_left_empty_while_it_is_rewritten_makes_no_version(desk, 
 
     fig.write_bytes(b"")
     time.sleep(0.9)
-    assert desk.sheet_for(fig)["version"] == 1
+    assert desk.sheet_for(fig)["save"] == 1
     assert desk.get(sheet["content_url"]).text == SVG.format(color="red")
 
     fig.write_text(SVG.format(color="blue"))
-    desk.await_condition(lambda s: desk.sheet_for(fig)["version"] > 1, what="the finished file")
-    assert desk.sheet_for(fig)["version"] == 2
+    desk.await_condition(lambda s: desk.sheet_for(fig)["save"] > 1, what="the finished file")
+    assert desk.sheet_for(fig)["save"] == 2
     assert desk.get(f"/api/content/main/{sheet['id']}/2").text == SVG.format(color="blue")
 
 
@@ -506,7 +507,7 @@ def test_publishing_a_file_that_has_gone_empty_leaves_its_sheet_as_it_was(desk, 
     assert desk.sheet_for(fig) is None, "a refused publish must not take the sheet out of the trash"
     restored = desk.post("/api/restore", {"sheet_id": sheet["id"]})
     assert restored.status == 200
-    assert desk.sheet_for(fig)["version"] == 1
+    assert desk.sheet_for(fig)["save"] == 1
 
 
 # --- 10: trash, tombstones, restore ---------------------------------------
@@ -561,7 +562,7 @@ def test_an_explicit_publish_clears_the_tombstone_and_returns_it_to_the_inbox(de
     sheet = desk.publish(fig).json()["sheet"]
 
     assert sheet["id"] == sid
-    assert sheet["version"] == 2
+    assert sheet["save"] == 2
     state = desk.state()
     assert [s["id"] for s in state["sheets"]] == [sid]
     assert state["trash"] == []
@@ -594,8 +595,8 @@ def test_a_restored_sheet_is_watched_again(desk, figures):
     fig.write_text(SVG.format(color="blue"))
 
     desk.await_condition(
-        lambda s: any(x["id"] == sid and x["version"] == 2 for x in s["sheets"]),
-        what="a version after restore",
+        lambda s: any(x["id"] == sid and x["save"] == 2 for x in s["sheets"]),
+        what="a save after restore",
     )
 
 
@@ -1061,7 +1062,7 @@ def test_every_kind_updates_in_place_like_an_image_sheet(desk, figures):
 
     for name, sid in ids.items():
         desk.await_condition(
-            lambda s, sid=sid: any(x["id"] == sid and x["version"] == 2 for x in s["sheets"]),
+            lambda s, sid=sid: any(x["id"] == sid and x["save"] == 2 for x in s["sheets"]),
             what=f"{name} version 2",
         )
         placement = desk.state()["layout"]["sheets"][sid]
@@ -1148,7 +1149,7 @@ def test_a_placed_sheet_is_not_sent_back_to_the_inbox_by_a_restart(desk, figures
     desk.restart()
     fig.write_text(SVG.format(color="blue"))
     desk.await_condition(
-        lambda s: any(x["id"] == sid and x["version"] == 2 for x in s["sheets"]),
+        lambda s: any(x["id"] == sid and x["save"] == 2 for x in s["sheets"]),
         what="version 2 after restart",
     )
 
@@ -1174,6 +1175,18 @@ def test_static_serving_cannot_escape_the_web_directory(desk):
     ):
         resp = desk.get(probe)
         assert resp.status == 404, f"{probe} returned {resp.status}"
+
+
+def test_every_picture_the_page_names_is_served(desk):
+    """The desk is made of them, and a missing one is a hole nobody reports."""
+    page = "".join(desk.get(path).text for path in ("/", "/desk.css", "/skins.css"))
+    pictures = set(re.findall(r"/[\w-]+\.(?:webp|png)\b", page))
+
+    assert pictures
+    for path in pictures:
+        resp = desk.get(path)
+        assert resp.status == 200, path
+        assert resp.headers["Content-Type"] == "image/" + path.rsplit(".", 1)[1]
 
 
 # --- 13: the /desk command ------------------------------------------------
@@ -1257,17 +1270,16 @@ def test_presenting_the_same_path_again_updates_it_rather_than_duplicating(desk,
     first = desk.sheet_for(fig)
     assert first["version"] == 1
 
-    # An explicit present always appends a version. Keep the source unchanged
-    # here so the watcher cannot publish its own version while the CLI starts.
+    fig.write_text(SVG.format(color="blue"))
     proc = run_desk("present", str(fig), port=desk.port, data_dir=desk.data_dir)
 
-    assert "fit.svg v2" in proc.stdout
+    assert "fit.svg v1" in proc.stdout, "it has not been marked, so it is still the first version"
     assert "updated in place" in proc.stdout
     assert len(desk.sheets()) == 1
     assert desk.sheet_for(fig)["id"] == first["id"]
 
 
-def test_present_after_a_watched_edit_keeps_the_sheet_and_versions(desk, figures):
+def test_presenting_what_the_watcher_already_saved_adds_nothing(desk, figures):
     fig = figures / "fit.svg"
     fig.write_text(SVG.format(color="red"))
     run_desk("present", str(fig), port=desk.port, data_dir=desk.data_dir)
@@ -1276,19 +1288,19 @@ def test_present_after_a_watched_edit_keeps_the_sheet_and_versions(desk, figures
     fig.write_text(SVG.format(color="blue"))
     desk.await_condition(
         lambda state: any(
-            sheet["id"] == first["id"] and sheet["version"] == 2
+            sheet["id"] == first["id"] and sheet["save"] == 2
             for sheet in state["sheets"]
         ),
         what="the watcher to publish the edit before the next CLI call",
     )
     proc = run_desk("present", str(fig), port=desk.port, data_dir=desk.data_dir)
 
-    assert "fit.svg v3" in proc.stdout
+    assert "fit.svg v1" in proc.stdout
     assert "updated in place" in proc.stdout
     assert len(desk.sheets()) == 1
     current = desk.sheet_for(fig)
     assert current["id"] == first["id"]
-    assert current["version"] == 3
+    assert current["saves"] == [1, 2] and current["working"] is None
     assert desk.get(current["content_url"]).text == SVG.format(color="blue")
 
 
@@ -1497,7 +1509,6 @@ def test_two_spellings_of_one_file_are_one_sheet(desk, figures):
     second = desk.publish(shouting).json()["sheet"]
 
     assert second["id"] == first["id"]
-    assert second["version"] == 2
     assert len(desk.sheets()) == 1
 
 
@@ -1515,18 +1526,18 @@ def test_a_path_in_either_unicode_normal_form_is_one_sheet(desk, figures):
     assert len(desk.sheets()) == 1
 
 
-def at_version(fig, n):
+def at_save(fig, n):
     return lambda state: any(
-        s["source_path"] == str(fig) and s["version"] == n for s in state["sheets"]
+        s["source_path"] == str(fig) and s["save"] == n for s in state["sheets"]
     )
 
 
-def test_a_file_saved_by_rename_makes_a_version_even_if_its_mtime_is_unchanged(desk, figures):
+def test_a_file_saved_by_rename_makes_a_save_even_if_its_mtime_is_unchanged(desk, figures):
     fig = figures / "fit.svg"
     fig.write_text(SVG.format(color="red"))
     desk.publish(fig)
     fig.write_text(SVG.format(color="blue"))
-    desk.await_condition(at_version(fig, 2), what="the watcher to settle on version 2")
+    desk.await_condition(at_save(fig, 2), what="the watcher to settle")
     stamp = _os.stat(fig)
 
     replacement = figures / "fit.svg.new"
@@ -1535,7 +1546,7 @@ def test_a_file_saved_by_rename_makes_a_version_even_if_its_mtime_is_unchanged(d
     _os.replace(replacement, fig)
 
     desk.await_condition(
-        at_version(fig, 3), what="a version from a save-by-rename that kept the mtime"
+        at_save(fig, 3), what="a save-by-rename that kept the mtime"
     )
 
 
@@ -1548,9 +1559,9 @@ def test_a_restart_does_not_change_which_event_a_later_publish_emits(desk, figur
 
     with desk.events() as stream:
         fig.write_text(SVG.format(color="blue"))
-        event = stream.await_event("sheet.version")
+        event = stream.await_event("sheet.saved")
 
-    assert event["sheet"]["version"] == 2
+    assert event["sheet"]["save"] == 2
     assert "layout" not in event
     placement = desk.state()["layout"]["sheets"][sid]
     assert (placement["x"], placement["y"], placement["inbox"]) == (300, 200, False)
@@ -1588,9 +1599,28 @@ def test_publishing_the_same_path_from_many_threads_at_once_makes_one_sheet(desk
     assert [r.status for r in replies] == [200] * 8
     sheets = desk.sheets()
     assert len(sheets) == 1
-    assert sheets[0]["versions"] == list(range(1, 9))
-    for n in sheets[0]["versions"]:
-        assert desk.get(f"/api/content/main/{sheets[0]['id']}/{n}").status == 200
+    assert sheets[0]["saves"] == [1], "they were all the same file"
+    assert [r.json()["new"] for r in replies].count(True) == 1
+
+
+def test_saves_sent_all_at_once_each_keep_their_own_bytes(desk):
+    import threading
+
+    contents = {SVG.format(color=f"#{i}{i}{i}") for i in range(8)}
+    replies = []
+    threads = [
+        threading.Thread(target=lambda c=c: replies.append(desk.send("alice-mac", ALICE_PATH, c.encode())))
+        for c in contents
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert [r.status for r in replies] == [200] * 8
+    [sheet] = desk.sheets()
+    assert sheet["saves"] == list(range(1, 9))
+    assert {desk.get(v["content_url"]).text for v in sheet["history"]} == contents
 
 
 def test_a_figure_inside_a_tmp_directory_is_rejected(desk, figures):
@@ -1790,7 +1820,7 @@ def test_sending_the_same_file_again_updates_that_sheet_in_place(desk):
     second = desk.send("alice-mac", ALICE_PATH, SVG.format(color="blue").encode()).json()["sheet"]
 
     assert second["id"] == sid
-    assert second["version"] == 2
+    assert second["save"] == 2 and second["working"] is None
     assert len(desk.sheets()) == 1
     assert desk.state()["layout"]["sheets"][sid] == before
     assert desk.get(second["content_url"]).text == SVG.format(color="blue")
@@ -1824,7 +1854,7 @@ def test_a_sent_sheet_is_never_watched_even_when_that_path_exists_here(desk, fig
     fig.write_text(SVG.format(color="green"))
     _time.sleep(1.0)
 
-    assert _by_id(desk, sent["id"])["version"] == 1
+    assert _by_id(desk, sent["id"])["save"] == 1
     assert desk.get(sent["content_url"]).text == SVG.format(color="blue")
 
     desk.restart()
@@ -1832,7 +1862,7 @@ def test_a_sent_sheet_is_never_watched_even_when_that_path_exists_here(desk, fig
     _time.sleep(1.0)
 
     again = _by_id(desk, sent["id"])
-    assert again["version"] == 1
+    assert again["save"] == 1
     assert again["origin"] == "alice-mac"
     assert desk.get(again["content_url"]).text == SVG.format(color="blue")
 
@@ -1845,7 +1875,7 @@ def test_a_sent_sheet_the_user_threw_away_comes_back_when_it_is_sent_again(desk)
     second = desk.send("alice-mac", ALICE_PATH, SVG.format(color="blue").encode()).json()["sheet"]
 
     assert second["id"] == first["id"]
-    assert second["version"] == 2
+    assert second["save"] == 2
     state = desk.state()
     assert [s["id"] for s in state["sheets"]] == [first["id"]]
     assert state["trash"] == []
@@ -1954,10 +1984,10 @@ def test_desk_present_to_sends_under_the_same_name_every_time(desk, figures, fre
     second = run_desk("present", str(fig), "--to", f"http://127.0.0.1:{desk.port}", port=free_port, env=NO_TAILSCALE)
 
     assert second.returncode == 0, second.stderr
-    assert "fit.svg v2" in second.stdout
+    assert "fit.svg v1" in second.stdout
     assert "updated in place on 127.0.0.1's desk" in second.stdout
     [sheet] = desk.sheets()
-    assert sheet["version"] == 2
+    assert sheet["save"] == 2
     assert desk.get(sheet["content_url"]).text == SVG.format(color="blue")
 
 
@@ -2045,9 +2075,9 @@ def test_the_same_file_on_two_desks_is_a_sheet_on_each_and_both_keep_updating(de
     assert on_paper["content_url"] != on_main["content_url"]
 
     fig.write_text(SVG.format(color="blue"))
-    desk.await_condition(lambda s: s["sheets"] and s["sheets"][0]["version"] == 2, what="paper's copy to update")
+    desk.await_condition(lambda s: s["sheets"] and s["sheets"][0]["save"] == 2, what="paper's copy to update")
     _desks(desk, "switch", "main")
-    desk.await_condition(lambda s: s["sheets"] and s["sheets"][0]["version"] == 2, what="main's copy to update")
+    desk.await_condition(lambda s: s["sheets"] and s["sheets"][0]["save"] == 2, what="main's copy to update")
 
 
 def test_a_versioned_content_url_names_its_desk_so_two_desks_never_share_one(desk, figures):
@@ -2180,6 +2210,17 @@ def _comment(desk, op, **params):
     return desk.post("/api/comments", {"op": op, **params})
 
 
+def _read(desk, sheet_id):
+    """An agent reads every comment on a sheet, as `desk feedback` says it has."""
+    [sheet] = [s for s in desk.sheets() if s["id"] == sheet_id]
+    response = desk.post(
+        "/api/feedback/given",
+        {"sheet_id": sheet_id, "comment_ids": [c["id"] for c in sheet["comments"]]},
+    )
+    assert response.status == 200, response.text
+    return response.json()["sheet"]
+
+
 def _sheet_with_svg(desk, figures, name="fit.svg", color="red"):
     fig = figures / name
     fig.write_text(SVG.format(color=color))
@@ -2218,33 +2259,35 @@ def test_a_comment_is_a_record_on_the_sheet_not_layout(desk, figures):
     [record] = index["sheets"]
     [stored] = record["comments"]
     assert set(stored) == {
-        "id", "number", "kind", "version", "anchor", "text", "created_at", "resolved_at", "resolved_version", "replies"
+        "id", "number", "kind", "version", "anchor", "text", "created_at", "resolved_at", "resolved_version",
+        "given_version", "replies"
     }
     assert stored["kind"] == "comment" and stored["replies"] == []
     assert stored["anchor"] is None
     assert "comments" not in _json.dumps(before)
 
 
-def test_a_comment_is_stamped_with_the_version_current_when_it_was_made(desk, figures):
+def test_a_comment_names_the_version_it_makes(desk, figures):
     fig, sheet = _sheet_with_svg(desk, figures)
     fig.write_text(SVG.format(color="blue"))
     desk.publish(fig)
 
-    _comment(desk, "add", sheet_id=sheet["id"], anchor={"x": 0, "y": 0, "w": 1, "h": 1}, text="on v2")
+    _comment(desk, "add", sheet_id=sheet["id"], anchor={"x": 0, "y": 0, "w": 1, "h": 1}, text="here")
     [back] = desk.sheets()
 
-    assert back["version"] == 2
-    assert back["comments"][0]["version"] == 2
+    assert back["version"] == 1, "the first the user has said anything about"
+    assert back["comments"][0]["version"] == 1 and back["comments"][0]["save"] == 2
 
 
-def test_a_new_version_keeps_old_comments_but_starts_with_no_open_comments(desk, figures):
+def test_a_save_after_an_agent_read_a_comment_keeps_it_but_starts_with_none_open(desk, figures):
     fig, sheet = _sheet_with_svg(desk, figures)
     _comment(desk, "add", sheet_id=sheet["id"], anchor={"x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5}, text="centre")
+    _read(desk, sheet["id"])
 
     fig.write_text(SVG.format(color="blue"))
     with desk.events() as stream:
         desk.publish(fig)
-        event = stream.await_event("sheet.version")
+        event = stream.await_event("sheet.saved")
 
     [back] = desk.sheets()
     assert back["version"] == 2
@@ -2279,7 +2322,7 @@ def test_a_comment_keeps_the_version_it_was_made_on_past_the_cap(desk, figures):
         desk.publish(fig)
 
     [back] = desk.sheets()
-    assert back["versions"] == [1] + list(range(3, 23)), "the last 20, plus the one the comment names"
+    assert back["saves"] == [1] + list(range(3, 23)), "the last 20, plus the one the comment names"
     assert desk.get(f"/api/content/main/{sheet['id']}/1").text == SVG.format(color="red")
     assert desk.get(f"/api/content/main/{sheet['id']}/2").status == 404
     [comment] = back["comments"]
@@ -2298,7 +2341,7 @@ def test_a_comment_outlives_a_version_evicted_before_comments_held_one(desk, fig
     desk.start()
 
     [back] = desk.sheets()
-    assert back["versions"] == [2]
+    assert back["saves"] == [2]
     [comment] = back["comments"]
     assert comment["version"] == 1
     assert comment["natural_size"] is None, "the version is gone, so there is nothing to measure"
@@ -2581,7 +2624,7 @@ def test_an_anchor_on_a_pdf_has_its_page(desk, figures):
 
 def test_a_comment_on_words_counts_for_as_long_as_the_words_are_there(desk, figures):
     # An agent works through the comments on a document one edit at a time,
-    # and every edit is a new version. The comments it has not reached yet are
+    # and every edit is a save. The comments it has not reached yet are
     # still waiting; the one it has rewritten is not.
     fig = figures / "notes.md"
     fig.write_text("alpha one\n\nbeta two\n")
@@ -2589,6 +2632,7 @@ def test_a_comment_on_words_counts_for_as_long_as_the_words_are_there(desk, figu
     _comment(desk, "add", sheet_id=sid, anchor=_passage("alpha one"), text="rename")
     _comment(desk, "add", sheet_id=sid, anchor=_passage("beta two"), text="cut")
     _comment(desk, "add", sheet_id=sid, anchor=None, text="shorter")
+    _read(desk, sid)
 
     fig.write_text("gamma one\n\nnew\n\nbeta two\n")
     second = desk.publish(fig).json()["sheet"]
@@ -2603,15 +2647,16 @@ def test_a_comment_on_words_counts_for_as_long_as_the_words_are_there(desk, figu
     assert third["open_comments"] == 0
 
 
-def test_a_comment_is_not_met_by_a_version_nobody_could_read(desk, figures):
+def test_a_comment_is_not_met_by_a_save_nobody_could_read(desk, figures):
     # A script that takes its time leaves a file cut off for a while, or full of
-    # bytes that are not text yet, and the desk can take that for a version.
+    # bytes that are not text yet, and the desk can take that for a save.
     notes, fig = figures / "notes.md", figures / "paper.pdf"
     drawn = paper(["alpha one"])
     for path, whole, partial in ((notes, b"alpha one\n", b"\xff\xfe\x00"), (fig, drawn, drawn[:60])):
         path.write_bytes(whole)
         sid = desk.publish(path).json()["sheet"]["id"]
         _comment(desk, "add", sheet_id=sid, anchor=_passage("alpha one"), text="rename")
+        _read(desk, sid)
         for data in (partial, whole):
             path.write_bytes(data)
             sheet = desk.publish(path).json()["sheet"]
@@ -2626,6 +2671,7 @@ def test_a_word_that_is_rewritten_is_gone_though_it_is_elsewhere_too(desk, figur
     _comment(desk, "add", sheet_id=sid, anchor=_passage("fast", "The fit is", "on every machine."), text="how fast?")
     _comment(desk, "add", sheet_id=sid, anchor=_passage("fast", "The fit is", "on every"), text="#question how fast?")
     _comment(desk, "add", sheet_id=sid, anchor=_passage("TP53", "a fast fit", "1.20 MYC"), text="which?")
+    _read(desk, sid)
 
     fig.write_text("It takes 3 s on every machine.\n\n    # a fast fit\n\n| TP53 | 1.44 |\n|---|---|\n| MYC | 0.29 |\n")
     met, asked, unmet = desk.publish(fig).json()["sheet"]["comments"]
@@ -2643,6 +2689,7 @@ def test_a_comment_on_a_thing_on_a_page_counts_for_as_long_as_the_thing_is_there
     _comment(desk, "add", sheet_id=sid, anchor=on('<button class="go">', "Run"), text="bigger")
     _comment(desk, "add", sheet_id=sid, anchor=on('<canvas id="c">', ""), text="log scale")
     _comment(desk, "add", sheet_id=sid, anchor=None, text="shorter")
+    _read(desk, sid)
 
     fig.write_text('<h1>Dose</h1>\n<button class="go wide">Run</button>\n<canvas id="c"></canvas>\n')
     second = desk.publish(fig).json()["sheet"]
@@ -2660,6 +2707,7 @@ def test_a_chart_drawn_again_at_another_size_is_still_that_chart(desk, figures):
     sid = desk.publish(fig).json()["sheet"]["id"]
     tag = chart.format(400.8).split("<path")[0]
     _comment(desk, "add", sheet_id=sid, anchor={**ELEMENT, "element": tag, "text": ""}, text="log scale")
+    _read(desk, sid)
 
     fig.write_text("<h2>Loss</h2>\n" + chart.format(403.2))
     assert desk.publish(fig).json()["sheet"]["comments"][0]["open_on"] == [1, 2]
@@ -2669,7 +2717,7 @@ def test_a_chart_drawn_again_at_another_size_is_still_that_chart(desk, figures):
 
 
 def test_a_comment_on_what_a_script_wrote_stays_until_it_is_resolved(desk, figures):
-    # The words are not in the file, so no version of the file can be seen to
+    # The words are not in the file, so no save of the file can be seen to
     # have lost them. A component built from React is all words like these.
     fig = figures / "react.html"
     fig.write_text("<div id=root></div><script>render('Saturates')</script>")
@@ -3026,11 +3074,12 @@ def test_desk_feedback_converts_svg_fractions_against_the_viewbox(desk, figures)
     assert "pixels on v1: x 230–346, y 86–259" in text
 
 
-def test_desk_feedback_omits_comments_from_older_versions(desk, figures):
+def test_desk_feedback_omits_comments_an_agent_read_before_the_last_save(desk, figures):
     raster = figures / "raster.png"
     raster.write_bytes(png(100, 100))
     sid = desk.publish(raster).json()["sheet"]["id"]
     _comment(desk, "add", sheet_id=sid, anchor={"x": 0.5, "y": 0.5, "w": 0.5, "h": 0.5}, text="corner")
+    _read(desk, sid)
     raster.write_bytes(png(200, 300))
     desk.publish(raster)
 
@@ -3048,6 +3097,7 @@ def test_desk_feedback_omits_legacy_comments_whose_version_is_no_longer_retained
     raster.write_bytes(png(100, 100))
     sid = desk.publish(raster).json()["sheet"]["id"]
     _comment(desk, "add", sheet_id=sid, anchor={"x": 0, "y": 0, "w": 0.5, "h": 0.5}, text="early")
+    _read(desk, sid)
     raster.write_bytes(png(200, 200))
     desk.publish(raster)
     # A comment holds its version now; an index from before that can still name a gone one.
@@ -3195,7 +3245,7 @@ def test_desk_feedback_never_starts_the_server(free_port, tmp_path):
     assert not (tmp_path / "never").exists()
 
 
-def test_desk_present_starts_fresh_without_old_comment_feedback(desk, figures):
+def test_desk_present_says_when_there_are_comments_to_read(desk, figures):
     fig = figures / "fit.svg"
     fig.write_text(SVG.format(color="red"))
     sid = desk.publish(fig).json()["sheet"]["id"]
@@ -3207,11 +3257,17 @@ def test_desk_present_starts_fresh_without_old_comment_feedback(desk, figures):
 
     _comment(desk, "add", sheet_id=sid, anchor=None, text="one")
     _comment(desk, "add", sheet_id=sid, anchor={"x": 0, "y": 0, "w": 0, "h": 0}, text="two")
+    fig.write_text(SVG.format(color="blue"))
     loud = run_desk("present", str(fig), port=desk.port, data_dir=desk.data_dir)
 
     assert loud.returncode == 0, loud.stderr
     lines = loud.stdout.strip().splitlines()
-    assert len(lines) == 2
+    assert lines[2] == f"2 open comments on this sheet — run: desk feedback {fig}"
+
+    _read(desk, sid)
+    fig.write_text(SVG.format(color="green"))
+    after = run_desk("present", str(fig), port=desk.port, data_dir=desk.data_dir)
+    assert len(after.stdout.strip().splitlines()) == 2
     assert desk.sheets()[0]["open_comments"] == 0
     assert len(desk.sheets()[0]["comments"]) == 2
 
@@ -3612,12 +3668,13 @@ def test_desk_export_keeps_the_versions_comments_name_and_lists_the_rest_as_not_
     for i in range(3):
         fig.write_text(SVG.format(color=f"#{i:06x}"))
         desk.publish(fig)
-    _comment(desk, "resolve", sheet_id=sheet["id"], comment_id=made)  # on v4
+    _comment(desk, "resolve", sheet_id=sheet["id"], comment_id=made)
     for i in range(3, 24):
         fig.write_text(SVG.format(color=f"#{i:06x}"))
         desk.publish(fig)
-    # v1 was made on, v4 resolved on: both held. v2 and v3 are gone. Then a
-    # comment from before that rule, naming a version the store no longer has.
+    # The first save was made on, so it is v1; the fourth was resolved on, so
+    # it is v2; and the last is what will be v3. Then a comment from before a
+    # commented one was kept, naming one the store no longer has.
     desk.stop()
     _forget_version(desk, sheet["id"], 4)
     desk.start()
@@ -3627,13 +3684,14 @@ def test_desk_export_keeps_the_versions_comments_name_and_lists_the_rest_as_not_
 
     assert proc.returncode == 0, proc.stderr
     [back] = _read_manifest(out)["sheets"]
-    assert [v["n"] for v in back["versions"]] == [1, 4] + list(range(6, 26))
+    assert [v["n"] for v in back["versions"]] == [1, 2, 3], "and nothing an agent saved between them"
     by_n = {v["n"]: v for v in back["versions"]}
     assert by_n[1]["retained"] is True and (out / by_n[1]["file"]).read_text() == SVG.format(color="red")
-    assert by_n[4] == {"n": 4, "sha256": None, "bytes": None, "created_at": None, "retained": False, "file": None}
-    assert not (out / "sheets" / "01-fit" / "v4.svg").exists(), "the manifest never claims a file it does not have"
+    assert (out / by_n[3]["file"]).read_text() == SVG.format(color="#000017")
+    assert by_n[2] == {"n": 2, "sha256": None, "bytes": None, "created_at": None, "retained": False, "file": None}
+    assert not (out / "sheets" / "01-fit" / "v2.svg").exists(), "the manifest never claims a file it does not have"
     [comment] = back["comments"]
-    assert comment["version"] == 1 and comment["resolved_version"] == 4
+    assert comment["version"] == 1 and comment["resolved_version"] == 2
 
 
 def test_a_comment_resolved_before_the_desk_recorded_the_version_reads_back_null(desk, figures):
@@ -3660,12 +3718,12 @@ def test_removing_a_comment_releases_the_version_only_it_held(desk, figures):
     for i in range(21):
         fig.write_text(SVG.format(color=f"#{i:06x}"))
         desk.publish(fig)
-    assert 1 in desk.sheets()[0]["versions"]
+    assert 1 in desk.sheets()[0]["saves"]
 
     _comment(desk, "remove", sheet_id=sheet["id"], comment_id=cid)
 
     [back] = desk.sheets()
-    assert back["versions"] == list(range(3, 23))
+    assert back["saves"] == list(range(3, 23))
     assert desk.get(f"/api/content/main/{sheet['id']}/1").status == 404
 
 
@@ -3740,44 +3798,325 @@ def test_desk_export_never_starts_the_server(free_port, tmp_path):
     assert not (tmp_path / "never").exists()
 
 
-def test_start_new_version_keeps_figure_and_old_comments_without_resolving(desk, figures):
+# --- versions are the user's, and an agent at work ------------------------
+
+
+def _save(desk, fig, color, n):
+    """The agent draws the figure again, and the watcher sees it."""
+    fig.write_text(SVG.format(color=color))
+    desk.await_condition(at_save(fig, n), what=f"save {n}")
+    return desk.sheet_for(fig)
+
+
+def _done(desk, *args, cwd=None):
+    return run_desk("done", *args, cwd=cwd, port=desk.port, data_dir=desk.data_dir)
+
+
+def test_however_often_an_agent_saves_the_version_stays_until_the_user_marks_one(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    assert _save(desk, fig, "blue", 2)["version"] == 1
+    assert _save(desk, fig, "green", 3)["version"] == 1
+
+    commented = _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="thicker lines").json()["sheet"]
+    assert commented["version"] == 1, "what the user commented on is v1 for good"
+    assert _save(desk, fig, "black", 4)["version"] == 2
+    last = _save(desk, fig, "white", 5)
+
+    assert last["version"] == 2
+    assert [(v["n"], v["version"], v["marked"]) for v in last["history"]] == [
+        (1, 1, False), (2, 1, False), (3, 1, True), (4, 2, False), (5, 2, False)
+    ]
+
+
+def test_resolving_and_following_up_mark_a_version_and_an_answer_does_not(desk, figures):
     fig, sheet = _sheet_with_svg(desk, figures)
     sid = sheet["id"]
-    _comment(desk, "add", sheet_id=sid, anchor=None, text="old")
-    original = desk.sheets()[0]["comments"]
-    content = desk.get(sheet["content_url"]).body
+    qid = _comment(desk, "add", sheet_id=sid, anchor=None, text="#question raw?").json()["sheet"]["comments"][0]["id"]
+    _save(desk, fig, "blue", 2)
+    back = _comment(desk, "reply", sheet_id=sid, comment_id=qid, author="agent", text="yes").json()["sheet"]
+    assert [v["marked"] for v in back["history"]] == [True, False]
+    assert back["comments"][0]["replies"][0]["version"] == 2
+    back = _comment(desk, "reply", sheet_id=sid, comment_id=qid, author="user", text="sure?").json()["sheet"]
+    assert [v["marked"] for v in back["history"]] == [True, True]
+    _save(desk, fig, "green", 3)
+    back = _comment(desk, "resolve", sheet_id=sid, comment_id=qid).json()["sheet"]
+    assert [v["marked"] for v in back["history"]] == [True, True, True]
+    assert back["comments"][0]["resolved_version"] == 3 and back["version"] == 3
+
+
+def test_keep_makes_a_version_of_any_save_and_holds_it_past_the_cap(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    sid = sheet["id"]
+    for i in range(3):
+        fig.write_text(SVG.format(color=f"#{i:06x}"))
+        desk.publish(fig)
     layout = desk.state()["layout"]
-    fig.unlink()  # The button uses the store, not the original file.
     with desk.events() as stream:
-        response = desk.post("/api/version", {"sheet_id": sid, "version": 1})
+        response = desk.post("/api/keep", {"sheet_id": sid, "save": 2})
         assert response.status == 200, response.text
-        event = stream.await_event("sheet.version")
-    back = response.json()["sheet"]
-    assert back["version"] == event["sheet"]["version"] == 2
-    assert back["comments"] == original
-    assert back["open_comments"] == 0
-    assert desk.get(back["content_url"]).body == content
-    assert desk.state()["layout"] == layout
-    _comment(desk, "add", sheet_id=sid, version=2, anchor=None, text="new")
-    _comment(desk, "add", sheet_id=sid, version=1, anchor=None, text="historical")
-    old_id = original[0]["id"]
-    response = _comment(desk, "resolve", sheet_id=sid, comment_id=old_id, version=1)
-    assert response.status == 200
-    back = response.json()["sheet"]
-    assert back["comments"][0]["resolved_version"] == 1
-    assert back["comments"][2]["version"] == 1
-    assert back["open_comments"] == 1
-    for version in (1, None, True, "2"):
-        assert desk.post("/api/version", {"sheet_id": sid, "version": version}).status == 400
-    assert desk.sheets()[0]["version"] == 2
-    for version in (999, True, "1"):
-        assert _comment(desk, "add", sheet_id=sid, version=version, anchor=None, text="bad").status == 400
-        assert _comment(desk, "resolve", sheet_id=sid, comment_id=old_id, version=version).status == 400
+        event = stream.await_event("sheet.changed")
+    assert "layout" not in event and desk.state()["layout"] == layout
+    [two] = [v for v in response.json()["sheet"]["history"] if v["n"] == 2]
+    assert (two["version"], two["marked"], two["kept"]) == (1, True, True)
+    assert response.json()["sheet"]["version"] == 2, "the latest is on the way to the next"
+    assert desk.post("/api/keep", {"sheet_id": sid, "save": 2}).json()["sheet"]["version"] == 2, "once is enough"
+
+    for i in range(3, 24):
+        fig.write_text(SVG.format(color=f"#{i:06x}"))
+        desk.publish(fig)
     desk.restart()
-    assert desk.sheets()[0]["comments"] == back["comments"]
-    assert desk.post("/api/version", {"sheet_id": "ghost", "version": 2}).status == 400
+
+    [back] = desk.sheets()
+    assert back["saves"][:2] == [2, 6] and back["version"] == 2
+    assert desk.get(f"/api/content/main/{sid}/2").text == SVG.format(color="#000000")
+    for save in (1, 999, True, "2"):
+        assert desk.post("/api/keep", {"sheet_id": sid, "save": save}).status == 400
+        assert _comment(desk, "add", sheet_id=sid, save=save, anchor=None, text="bad").status == 400
+    assert desk.post("/api/keep", {"sheet_id": "ghost", "save": 2}).status == 400
     desk.post("/api/trash", {"sheet_id": sid})
-    assert desk.post("/api/version", {"sheet_id": sid, "version": 2}).status == 400
+    assert desk.post("/api/keep", {"sheet_id": sid, "save": 2}).status == 400
+
+
+def test_a_sheet_from_when_every_save_was_a_version_keeps_its_numbers(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="old")
+    for color in ("blue", "green"):
+        fig.write_text(SVG.format(color=color))
+        desk.publish(fig)
+    desk.stop()
+    index_path = desk.desk_dir / "sheets.json"
+    index = _json.loads(index_path.read_text())
+    [record] = index["sheets"]
+    del record["marked"], record["working"], record["comments"][0]["given_version"]
+    index_path.write_text(_json.dumps(index))
+    desk.start()
+
+    [back] = desk.sheets()
+    assert back["version"] == 3 and [v["version"] for v in back["history"]] == [1, 2, 3]
+    assert back["open_comments"] == 0, "it went with its own version then, and is not brought back"
+    assert _save(desk, fig, "black", 4)["version"] == 4
+    assert _save(desk, fig, "white", 5)["version"] == 4
+
+
+def test_a_comment_no_agent_has_read_stays_open_however_often_it_is_saved(desk, figures):
+    # The user was looking at the second save, and the third came as they wrote.
+    fig, sheet = _sheet_with_svg(desk, figures)
+    box = {"x": 0.5, "y": 0.5, "w": 0.1, "h": 0.1}
+    _save(desk, fig, "blue", 2)
+    _save(desk, fig, "green", 3)
+    back = _comment(desk, "add", sheet_id=sheet["id"], save=2, anchor=box, text="too thin").json()["sheet"]
+    assert back["comments"][0]["save"] == 2 and back["comments"][0]["open_on"] == [2, 3]
+    assert back["comments"][0]["version"] == 1 and back["version"] == 2
+    assert _save(desk, fig, "black", 4)["open_comments"] == 1
+
+    text = _feedback(desk, cwd=figures).stdout
+    assert "v2 · 1 open comment" in text and "#1  on v1 — centre" in text
+
+    after = _save(desk, fig, "white", 5)
+    assert after["open_comments"] == 0, "the agent had read it, so this may be the answer"
+    assert after["comments"][0]["open_on"] == [2, 3, 4]
+
+
+def test_looking_round_the_desk_is_not_reading_the_comments(desk, figures, tmp_path):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="thicker")
+    assert "thicker" in _feedback(desk, "--all", cwd=figures).stdout
+    assert desk.sheets()[0]["working"] is None and desk.sheets()[0]["comments"][0]["given_version"] is None
+
+    assert "thicker" in _feedback(desk, "--json", cwd=figures).stdout
+    [back] = desk.sheets()
+    assert back["comments"][0]["given_version"] == 1
+    assert (back["working"]["why"], back["working"]["count"]) == ("feedback", 1)
+    desk.post("/api/done", {"sheet_id": sheet["id"]})
+    _feedback(desk, cwd=figures)
+    assert desk.sheets()[0]["working"] is None, "reading it a second time is not starting again"
+
+
+def test_a_sheet_is_being_worked_on_from_a_save_until_the_agent_is_done(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    assert sheet["working"] is None, "it has only just been handed over"
+    working = _save(desk, fig, "blue", 2)["working"]
+    assert working["why"] == "saved" and 0 <= working["for"] < 5 and 290 < working["left"] <= 300
+
+    desk.restart()
+    assert desk.sheets()[0]["working"]["why"] == "saved"
+    with desk.events() as stream:
+        proc = _done(desk, "fit.svg", cwd=figures)
+        event = stream.await_event("sheet.changed")
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "fit.svg v1 — ready for the user"
+    assert event["sheet"]["working"] is None and "layout" not in event
+    assert desk.sheets()[0]["working"] is None
+
+
+def test_done_takes_in_what_was_saved_the_moment_before(desk, figures):
+    # `python plot.py && desk done fig.svg` is quicker than the watcher.
+    fig, sheet = _sheet_with_svg(desk, figures)
+    with desk.events() as stream:
+        fig.write_text(SVG.format(color="blue"))
+        [back] = desk.post("/api/done", {"path": str(fig)}).json()["sheets"]
+        assert back["save"] == 2 and back["working"] is None
+        _time.sleep(1.0)
+        desk.post("/api/keep", {"sheet_id": sheet["id"], "save": 2})
+        told = [stream.next_event()["type"] for _ in range(2)]
+        assert told == ["sheet.saved", "sheet.changed"], "and the watcher had nothing to add"
+    assert desk.sheets()[0]["working"] is None
+
+
+def test_an_agent_that_never_says_it_is_done_is_not_waited_for_long(tmp_path, figures):
+    from conftest import DeskServer
+
+    desk = DeskServer(tmp_path / "quick", env={"DESK_WORKING_FOR": "1.5"})
+    try:
+        fig, sheet = _sheet_with_svg(desk, figures)
+        assert _save(desk, fig, "blue", 2)["working"]
+        desk.await_condition(lambda s: s["sheets"][0]["working"] is None, what="the work to lapse")
+        _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="thicker")
+        assert _read(desk, sheet["id"])["working"]["left"] > 3, "it has to be read and acted on before a save"
+    finally:
+        desk.stop()
+
+
+def test_done_reaches_every_desk_the_file_is_on_and_brings_nothing_back(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    desk.post("/api/desks", {"op": "create", "name": "paper"})
+    desk.publish(fig)
+    _save(desk, fig, "blue", 2)
+    desk.post("/api/desks", {"op": "switch", "name": "main"})
+    assert desk.sheets()[0]["working"]
+
+    assert _done(desk, str(fig)).returncode == 0
+
+    assert desk.sheets()[0]["working"] is None
+    desk.post("/api/trash", {"sheet_id": sheet["id"]})
+    desk.post("/api/desks", {"op": "switch", "name": "paper"})
+    assert desk.sheets()[0]["working"] is None
+    desk.post("/api/clear", {})
+    proc = _done(desk, str(fig))
+    assert proc.returncode != 0 and "is not a sheet on any desk" in proc.stderr
+    assert desk.sheets() == []
+    for body in ({}, {"path": "fit.svg"}, {"path": 3}, {"sheet_id": None}):
+        assert desk.post("/api/done", body).status == 400
+
+
+def test_done_goes_on_past_a_file_that_is_not_a_sheet(desk, figures):
+    fig, _ = _sheet_with_svg(desk, figures)
+    _save(desk, fig, "blue", 2)
+
+    proc = _done(desk, str(figures / "helper.svg"), str(fig))
+
+    assert proc.returncode != 0 and "helper.svg is not a sheet" in proc.stderr
+    assert proc.stdout == f"{fig.name} v1 — ready for the user\n"
+    assert desk.sheets()[0]["working"] is None
+
+
+def test_done_speaks_of_the_desk_that_is_out(desk, figures):
+    fig, _ = _sheet_with_svg(desk, figures)
+    desk.post("/api/desks", {"op": "create", "name": "paper"})
+    sheet = desk.publish(fig).json()["sheet"]
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="thicker")
+
+    assert "1 comment on it you have not read" in _done(desk, str(fig)).stdout
+
+
+def test_a_file_that_changed_while_nobody_looked_is_not_being_worked_on(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    long_ago = _time.time() - 3600
+
+    desk.post("/api/trash", {"sheet_id": sheet["id"]})
+    fig.write_text(SVG.format(color="blue"))
+    _os.utime(fig, (long_ago, long_ago))
+    desk.post("/api/restore", {"sheet_id": sheet["id"]})
+    desk.await_condition(at_save(fig, 2), what="the save made in the trash")
+    assert desk.sheets()[0]["working"] is None
+
+    desk.stop()
+    fig.write_text(SVG.format(color="green"))
+    _os.utime(fig, (long_ago, long_ago))
+    desk.start()
+    desk.await_condition(at_save(fig, 3), what="the save made while the desk was down")
+    assert desk.sheets()[0]["working"] is None
+
+
+def test_what_was_saved_before_a_comment_was_read_does_not_answer_it(desk, figures):
+    # `python plot.py && desk feedback fig.svg` is quicker than the watcher.
+    fig, sheet = _sheet_with_svg(desk, figures)
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="thicker")
+    fig.write_text(SVG.format(color="blue"))
+
+    read = _read(desk, sheet["id"])
+
+    assert read["save"] == 2 and read["open_comments"] == 1
+    assert read["working"]["why"] == "feedback"
+    assert _save(desk, fig, "green", 3)["open_comments"] == 0
+
+
+def test_a_follow_up_is_something_new_to_read(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    asked = _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="#question log?").json()["sheet"]
+    question = {"sheet_id": sheet["id"], "comment_id": asked["comments"][0]["id"]}
+    _read(desk, sheet["id"])
+    _comment(desk, "reply", author="agent", text="no", **question)
+    assert "not read" not in _done(desk, str(fig)).stdout
+
+    _comment(desk, "reply", author="user", text="then make it log", **question)
+
+    assert "1 comment on it you have not read" in _done(desk, str(fig)).stdout
+    assert _read(desk, sheet["id"])["working"]["why"] == "feedback"
+
+
+def test_a_wait_names_the_desk_it_heard_from(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    desk.post("/api/desks", {"op": "create", "name": "paper"})
+    desk.publish(fig)
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="thicker")
+    waiter = _Waiter(desk, path=str(fig))
+    desk.post("/api/feedback", {"sheet_id": sheet["id"]})
+
+    waiter.join()
+
+    assert waiter.result.json()["desk"] == "paper"
+
+
+def test_what_was_said_on_an_older_desk_is_a_version_here_too(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    _save(desk, fig, "blue", 2)
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="one")
+    _save(desk, fig, "green", 3)
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="two")
+    desk.stop()
+    index = desk.desk_dir / "sheets.json"
+    index.write_text(re.sub(r'("marked":\s*\[\s*2),\s*3', r"\1", index.read_text()))
+    assert re.search(r'"marked":\s*\[\s*2\s*\]', index.read_text())
+    desk.start()
+
+    assert [c["version"] for c in desk.sheets()[0]["comments"]] == [1, 2]
+
+
+def test_done_says_when_the_user_wrote_something_meanwhile(desk, figures):
+    fig, sheet = _sheet_with_svg(desk, figures)
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="read")
+    _read(desk, sheet["id"])
+    assert len(_done(desk, str(fig)).stdout.splitlines()) == 1
+    _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="not read")
+
+    lines = _done(desk, str(fig)).stdout.splitlines()
+
+    assert lines[1] == f"1 comment on it you have not read — run: desk feedback {fig}"
+
+
+def test_desk_done_never_starts_the_server(free_port, tmp_path):
+    proc = run_desk("done", "fig.svg", cwd=tmp_path, port=free_port, data_dir=tmp_path / "data")
+    assert proc.returncode != 0 and "not running" in proc.stderr
+    assert not (tmp_path / "data").exists()
+
+
+def test_a_sent_sheet_is_never_being_worked_on_here(desk):
+    sent = desk.send("alice-mac", ALICE_PATH, SVG.format(color="red").encode()).json()["sheet"]
+    _comment(desk, "add", sheet_id=sent["id"], anchor=None, text="thicker")
+    assert _read(desk, sent["id"])["working"] is None
+    again = desk.send("alice-mac", ALICE_PATH, SVG.format(color="blue").encode()).json()["sheet"]
+    assert again["save"] == 2 and again["working"] is None
 
 
 # --- 22: questions and answers ---------------------------------------------
@@ -3808,16 +4147,17 @@ def test_a_comment_that_starts_with_question_is_a_question_without_the_tag(desk,
     assert "needs some text after #question" in _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="#question").text
 
 
-def test_a_question_outlives_new_versions_until_resolved_and_a_comment_does_not(desk, figures):
+def test_a_question_outlives_every_save_until_resolved_and_a_comment_read_does_not(desk, figures):
     fig, sheet = _sheet_with_svg(desk, figures)
     _comment(desk, "add", sheet_id=sheet["id"], anchor={"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}, text="#question is this the raw data?")
     _comment(desk, "add", sheet_id=sheet["id"], anchor=None, text="needs a title")
     assert desk.sheets()[0]["open_comments"] == 2
+    _read(desk, sheet["id"])
 
     fig.write_text(SVG.format(color="blue"))
     with desk.events() as stream:
         desk.publish(fig)
-        stream.await_event("sheet.version")
+        stream.await_event("sheet.saved")
     [back] = desk.sheets()
     assert back["version"] == 2
     assert back["open_comments"] == 1, "the question is still waiting; the comment was about v1"
@@ -3825,7 +4165,7 @@ def test_a_question_outlives_new_versions_until_resolved_and_a_comment_does_not(
     assert question["version"] == 1 and question["resolved_at"] is None
     assert comment["version"] == 1 and comment["resolved_at"] is None
 
-    response = _comment(desk, "resolve", sheet_id=sheet["id"], comment_id=question["id"], version=2)
+    response = _comment(desk, "resolve", sheet_id=sheet["id"], comment_id=question["id"], save=2)
     assert response.json()["sheet"]["open_comments"] == 0
     assert response.json()["sheet"]["comments"][0]["resolved_version"] == 2
 
@@ -3853,7 +4193,7 @@ def test_a_reply_goes_in_an_open_questions_thread_and_nowhere_else(desk, figures
         {"comment_id": qid, "author": "bot", "text": "who?"},
         {"comment_id": qid, "author": "agent", "text": "   "},
         {"comment_id": "ghost", "author": "agent", "text": "nobody"},
-        {"comment_id": qid, "author": "agent", "text": "stale", "version": 9},
+        {"comment_id": qid, "author": "agent", "text": "stale", "save": 9},
     ):
         resp = _comment(desk, "reply", sheet_id=sid, **bad)
         assert resp.status == 400, bad
@@ -3900,6 +4240,7 @@ def test_desk_feedback_reports_questions_with_their_thread_across_versions(desk,
     sid = desk.publish(raster).json()["sheet"]["id"]
     _comment(desk, "add", sheet_id=sid, anchor={"x": 0.5, "y": 0.5, "w": 0.5, "h": 0.5}, text="#question what is the unit?")
     _comment(desk, "add", sheet_id=sid, anchor=None, text="on v1 only")
+    _read(desk, sid)
     raster.write_bytes(png(200, 300))
     desk.publish(raster)
     _comment(desk, "add", sheet_id=sid, anchor=None, text="on v2")
@@ -3992,7 +4333,7 @@ def test_a_lone_question_from_an_older_version_still_lets_the_user_press_feedbac
     fig.write_text(SVG.format(color="blue"))
     with desk.events() as stream:
         desk.publish(fig)
-        stream.await_event("sheet.version")
+        stream.await_event("sheet.saved")
     assert desk.sheets()[0]["version"] == 2
 
     resp = desk.post("/api/feedback", {"sheet_id": sid})
@@ -4000,5 +4341,5 @@ def test_a_lone_question_from_an_older_version_still_lets_the_user_press_feedbac
     assert resp.json()["sheet"]["open_comments"] == 1
 
     qid = desk.sheets()[0]["comments"][0]["id"]
-    _comment(desk, "resolve", sheet_id=sid, comment_id=qid, version=2)
+    _comment(desk, "resolve", sheet_id=sid, comment_id=qid, save=2)
     assert desk.post("/api/feedback", {"sheet_id": sid}).status == 400
